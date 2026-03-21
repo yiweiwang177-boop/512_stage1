@@ -165,3 +165,12 @@ cython_debug/
 /data/
 /outputs/
 /cache/
+
+# Worktree runtime/temp artifacts
+.codex_tmp/
+.mplconfig/
+output/
+logs/
+tmp/
+temp/
+bundled_samples/combined_overlays/
