@@ -46,6 +46,21 @@ class OpticDiscLabels():
     PPA_B = [8]
     PPA_G = [9]
 
+
+def compute_rnfl_mask_2d(mask_2d: np.ndarray, labels=OpticDiscLabels) -> np.ndarray:
+    rnfl_map = np.isin(mask_2d, labels.RNFL).astype('uint8')
+    vessels_map = np.isin(mask_2d, labels.VESSELS).astype('uint8')
+    background = np.isin(mask_2d, labels.RNFL_AND_VESSELS).astype('uint8')
+
+    background_filled = binary_fill_holes(background)
+    dist_rnfl = distance_transform_edt(1-rnfl_map)
+    dist_background = distance_transform_edt(background_filled)
+    rnfl_map = (
+        binary_fill_holes(rnfl_map)
+        + (vessels_map & (dist_rnfl < dist_background))
+    ) > 0
+    return rnfl_map
+
 def read_optic_disc_image(imagepath, maskpath):
     _ , ext = os.path.splitext(imagepath)
     if ext == '.dcm' or ext == '.img':
@@ -116,15 +131,7 @@ class OpticDiscRadialBScan(OpticDiscBscan):
 
     def get_rnfl_mask(self):
         if self.rnfl_mask is None:
-            rnfl_map = np.isin(self.mask, self.labels.RNFL).astype('uint8')
-            vessels_map = np.isin(self.mask, self.labels.VESSELS).astype('uint8')
-            background = np.isin(self.mask, self.labels.RNFL_AND_VESSELS).astype('uint8')
-
-            background_filled = binary_fill_holes(background)
-            dist_rnfl = distance_transform_edt(1-rnfl_map)
-            dist_background = distance_transform_edt(background_filled)
-            rnfl_map = (binary_fill_holes(rnfl_map) + (vessels_map & (dist_rnfl < dist_background))) > 0
-            self.rnfl_mask = rnfl_map
+            self.rnfl_mask = compute_rnfl_mask_2d(self.mask, self.labels)
         return self.rnfl_mask
 
     def detect_bm_opening(self):
@@ -266,15 +273,7 @@ class OpticDiscCircularBScan(OpticDiscBscan):
 
     @cached_property
     def rnfl_mask(self):
-
-        rnfl_map = np.isin(self.mask, self.labels.RNFL).astype('uint8')
-        vessels_map = np.isin(self.mask, self.labels.VESSELS).astype('uint8')
-        background = np.isin(self.mask, self.labels.RNFL_AND_VESSELS).astype('uint8')
-        background_filled = binary_fill_holes(background)
-        dist_rnfl = distance_transform_edt(1-rnfl_map)
-        dist_background = distance_transform_edt(background_filled)
-        rnfl_map = (binary_fill_holes(rnfl_map) + (vessels_map & (dist_rnfl < dist_background))) > 0
-        return rnfl_map
+        return compute_rnfl_mask_2d(self.mask, self.labels)
     
     def get_all_features(self):
         results = {}
@@ -606,16 +605,10 @@ class OpticDiscVolume(OCT3DVolume, AbstractOpticDiscOCT):
     
     def get_rnfl_mask(self):
         if self.rnfl_mask is None:
-            rnfl_map = np.isin(self.mask, self.labels.RNFL).astype('uint8')
-            vessels_map = np.isin(self.mask, self.labels.VESSELS).astype('uint8')
-            background = np.isin(self.mask, self.labels.RNFL_AND_VESSELS).astype('uint8')
-
-            for bscan in range(rnfl_map.shape[0]):
-                background_filled = binary_fill_holes(background[bscan])
-                dist_rnfl = distance_transform_edt(1-rnfl_map[bscan])
-                dist_background = distance_transform_edt(background_filled)
-                rnfl_map[bscan] = (binary_fill_holes(rnfl_map[bscan]) + (vessels_map[bscan] & (dist_rnfl < dist_background))) > 0
-            self.rnfl_mask = rnfl_map
+            self.rnfl_mask = np.array(
+                [compute_rnfl_mask_2d(bscan, self.labels) for bscan in self.mask],
+                dtype=bool
+            )
         return self.rnfl_mask
     
     def get_bmo_contour_and_mask(self, kernel_size=7):
