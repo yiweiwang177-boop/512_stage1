@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import random
+import shutil
 import time
 import warnings
 from dataclasses import dataclass
@@ -798,101 +799,161 @@ def _moving_mean(values: np.ndarray, window: int) -> np.ndarray:
     return np.asarray(means, dtype=float)
 
 
-def _odd_clamped_size(value: int, minimum: int, maximum: int, upper_bound: int) -> int:
-    size = int(np.clip(value, minimum, maximum))
-    if size % 2 == 0:
-        size += 1
-    if upper_bound <= 0:
-        return 0
-    if size > upper_bound:
-        size = upper_bound if upper_bound % 2 == 1 else max(1, upper_bound - 1)
-    return max(1, size)
+def _contiguous_segments(mask: np.ndarray) -> list[tuple[int, int]]:
+    segments = []
+    start = None
+    for index, value in enumerate(mask):
+        if value and start is None:
+            start = index
+        elif not value and start is not None:
+            segments.append((start, index - 1))
+            start = None
+    if start is not None:
+        segments.append((start, len(mask) - 1))
+    return segments
 
 
-def _stable_run_diagnostics(y_values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if len(y_values) == 0:
-        return np.asarray([], dtype=float), np.asarray([], dtype=float)
-    slopes = np.zeros(len(y_values), dtype=float)
-    jumps = np.zeros(len(y_values), dtype=float)
-    if len(y_values) > 1:
-        deltas = np.abs(np.diff(y_values))
-        slopes[1:] = deltas
-        slopes[:-1] = np.maximum(slopes[:-1], deltas)
-        jumps[1:] = deltas
-    return slopes, jumps
+def _rolling_window_max_mean(values: np.ndarray, window: int) -> float:
+    if len(values) == 0:
+        return 0.0
+    if len(values) < window:
+        return float(np.mean(values))
+    return float(max(np.mean(values[index:index + window]) for index in range(0, len(values) - window + 1)))
 
 
-def _stable_run_ok(y_values: np.ndarray, slopes: np.ndarray, jumps: np.ndarray, reference_y: float, tol_y: int, max_slope: float, max_jump: float) -> bool:
-    return (
-        np.all(y_values >= reference_y - tol_y)
-        and np.all(slopes <= max_slope)
-        and np.all(jumps <= max_jump)
+def _compute_signal_profile(original_image: np.ndarray, usable_x: np.ndarray, usable_y: np.ndarray) -> tuple[np.ndarray, dict]:
+    image_height = int(original_image.shape[0])
+    half_window = int(np.clip(round(image_height * 0.01), 4, 7))
+    scores = []
+    for x_value, y_value in zip(usable_x, usable_y):
+        center_y = int(round(y_value))
+        y_start = max(0, center_y - half_window)
+        y_end = min(image_height, center_y + half_window + 1)
+        vertical_band = original_image[y_start:y_end, int(x_value)].astype(float)
+        if len(vertical_band) == 0:
+            scores.append(0.0)
+            continue
+        denoised_band = _moving_median(vertical_band, 3) if len(vertical_band) >= 3 else vertical_band
+        scores.append(_rolling_window_max_mean(denoised_band, min(3, len(denoised_band))))
+    raw_profile = np.asarray(scores, dtype=float)
+    smoothed_profile = _moving_mean(raw_profile, 5) if len(raw_profile) >= 5 else raw_profile
+    return smoothed_profile, {
+        'vertical_half_window_px': half_window,
+        'signal_profile_median': float(np.median(smoothed_profile)) if len(smoothed_profile) else 0.0,
+        'signal_profile_q80': float(np.percentile(smoothed_profile, 80)) if len(smoothed_profile) else 0.0,
+    }
+
+
+def _choose_central_high_signal_band(usable_x: np.ndarray, signal_profile: np.ndarray) -> tuple[tuple[int, int] | None, dict]:
+    if len(signal_profile) == 0:
+        return None, {'threshold': 0.0, 'central_band_candidates': []}
+    profile_median = float(np.median(signal_profile))
+    profile_q80 = float(np.percentile(signal_profile, 80))
+    threshold = profile_median + 0.35 * max(0.0, profile_q80 - profile_median)
+    candidate_segments = _contiguous_segments(signal_profile >= threshold)
+    if not candidate_segments:
+        best_index = int(np.argmax(signal_profile))
+        candidate_segments = [(best_index, best_index)]
+
+    usable_width = max(1.0, float(usable_x[-1] - usable_x[0]))
+    center_x = 0.5 * float(usable_x[0] + usable_x[-1])
+    central_focus_start = center_x - 0.2 * usable_width
+    central_focus_end = center_x + 0.2 * usable_width
+    scored_candidates = []
+    for start_index, end_index in candidate_segments:
+        start_x = float(usable_x[start_index])
+        end_x = float(usable_x[end_index])
+        overlap = max(0.0, min(end_x, central_focus_end) - max(start_x, central_focus_start))
+        length = end_index - start_index + 1
+        band_width = max(1.0, end_x - start_x + 1.0)
+        mean_signal = float(np.mean(signal_profile[start_index:end_index + 1]))
+        segment_center = 0.5 * (start_x + end_x)
+        center_distance = abs(segment_center - center_x)
+        covers_center = start_x <= center_x <= end_x
+        scored_candidates.append({
+            'indices': (start_index, end_index),
+            'start_x': int(start_x),
+            'end_x': int(end_x),
+            'overlap': float(overlap),
+            'overlap_ratio': float(overlap / band_width),
+            'length': int(length),
+            'mean_signal': mean_signal,
+            'center_distance': float(center_distance),
+            'covers_center': bool(covers_center),
+        })
+
+    centered = [candidate for candidate in scored_candidates if candidate['covers_center']]
+    overlapping = [candidate for candidate in scored_candidates if candidate['overlap'] > 0]
+    pool = centered if centered else overlapping if overlapping else scored_candidates
+    chosen = max(
+        pool,
+        key=lambda item: (
+            item['covers_center'],
+            item['overlap_ratio'],
+            -item['center_distance'],
+            item['length'],
+            item['mean_signal'],
+        ),
     )
+    return chosen['indices'], {
+        'threshold': float(threshold),
+        'central_focus_start_x': int(round(central_focus_start)),
+        'central_focus_end_x': int(round(central_focus_end)),
+        'central_band_candidates': scored_candidates,
+        'chosen_band_start_x': chosen['start_x'],
+        'chosen_band_end_x': chosen['end_x'],
+    }
 
 
-def _find_stable_entry_candidate(y_values: np.ndarray, slopes: np.ndarray, jumps: np.ndarray, reference_y: float, tol_y: int, max_slope: float, max_jump: float, stable_run: int, side: str, platform_bounds: tuple) -> int | None:
-    if len(y_values) < stable_run:
-        return None
-    platform_start, platform_end = platform_bounds
+def _refine_signal_band_boundary(signal_profile: np.ndarray, initial_index: int, side: str, window: int, threshold: float) -> int:
+    if len(signal_profile) == 0:
+        return initial_index
     if side == 'left':
-        for start in range(0, max(0, platform_end + 1)):
-            end = start + stable_run
-            if end > len(y_values):
-                break
-            if _stable_run_ok(y_values[start:end], slopes[start:end], jumps[start:end], reference_y, tol_y, max_slope, max_jump):
-                return start
+        indices = range(initial_index, min(len(signal_profile), initial_index + window + 1))
     else:
-        min_start = max(0, platform_start)
-        for start in range(len(y_values) - stable_run, min_start - 1, -1):
-            end = start + stable_run
-            if _stable_run_ok(y_values[start:end], slopes[start:end], jumps[start:end], reference_y, tol_y, max_slope, max_jump):
-                return end - 1
-    return None
-
-
-def _refine_endpoint_candidate(candidate_index: int | None, y_values: np.ndarray, slopes: np.ndarray, usable_x: np.ndarray, reference_y: float, safety_margin_x: int, side: str, refine_window: int) -> int | None:
-    if candidate_index is None or len(y_values) == 0:
-        return candidate_index
-    if side == 'left':
-        indices = range(candidate_index, min(len(y_values), candidate_index + refine_window + 1))
-        boundary_x = usable_x[0]
-    else:
-        indices = range(max(0, candidate_index - refine_window), candidate_index + 1)
-        boundary_x = usable_x[-1]
-
-    best_index = candidate_index
-    best_score = None
+        indices = range(initial_index, max(-1, initial_index - window - 1), -1)
+    gradient = np.abs(np.gradient(signal_profile)) if len(signal_profile) > 1 else np.zeros(len(signal_profile), dtype=float)
+    window_indices = list(indices)
+    if not window_indices:
+        return initial_index
+    gradient_limit = float(np.percentile(gradient[window_indices], 65)) if len(window_indices) > 1 else float(gradient[initial_index])
+    best_index = initial_index
     for index in indices:
-        low_penalty = max(0.0, reference_y - y_values[index])
-        flat_penalty = slopes[index]
-        boundary_distance = abs(int(usable_x[index]) - int(boundary_x))
-        boundary_penalty = 2.0 if boundary_distance < max(3, safety_margin_x // 2) else 0.0
-        score = low_penalty + flat_penalty + boundary_penalty
-        if best_score is None or score < best_score - 1e-6:
-            best_score = score
-            best_index = index
-    return best_index
+        if side == 'left':
+            local_slice = signal_profile[index:min(len(signal_profile), index + 3)]
+        else:
+            local_slice = signal_profile[max(0, index - 2):index + 1]
+        if len(local_slice) == 0:
+            continue
+        if float(np.mean(local_slice)) < threshold:
+            continue
+        if float(gradient[index]) > gradient_limit:
+            continue
+        best_index = index
+        break
+    return int(best_index)
 
 
-def _slice_mean(y_values: np.ndarray, start: int, end: int) -> float | None:
-    if start > end or start < 0 or end >= len(y_values):
+def _mean_segment(values: np.ndarray, start: int, end: int) -> float | None:
+    if start > end or len(values) == 0:
         return None
-    segment = y_values[start:end + 1]
-    if len(segment) == 0:
+    start = max(0, start)
+    end = min(len(values) - 1, end)
+    if start > end:
         return None
-    return float(np.mean(segment))
+    return float(np.mean(values[start:end + 1]))
 
 
-def _detect_research_endpoints(rnfl_bottom: list, bmo_endpoints: dict | None) -> dict:
-    fallback_reason = []
+def _detect_research_endpoints(rnfl_bottom: list, bmo_endpoints: dict | None, original_image: np.ndarray) -> dict:
     if not rnfl_bottom:
         raise CoordinateExportError('Cannot detect research endpoints without RNFL lower-boundary points.')
 
     x_values = np.asarray([point[0] for point in rnfl_bottom], dtype=int)
     y_values = np.asarray([point[1] for point in rnfl_bottom], dtype=float)
+    reasons = []
 
     if bmo_endpoints is None:
-        fallback_reason.append('missing_bmo_endpoints')
+        reasons.append('missing_bmo_endpoints')
         left_bmo_x = int(x_values[0])
         right_bmo_x = int(x_values[-1])
     else:
@@ -905,7 +966,7 @@ def _detect_research_endpoints(rnfl_bottom: list, bmo_endpoints: dict | None) ->
     safety_margin = int(np.clip(round(0.06 * bmo_width), 8, 24))
     usable_mask = (x_values >= left_bmo_x + safety_margin) & (x_values <= right_bmo_x - safety_margin)
     if np.count_nonzero(usable_mask) < 10:
-        fallback_reason.append('usable_span_too_small_after_margin')
+        reasons.append('usable_span_too_small_after_margin')
         usable_mask = (x_values >= left_bmo_x) & (x_values <= right_bmo_x)
     usable_x = x_values[usable_mask]
     usable_y = y_values[usable_mask]
@@ -917,134 +978,80 @@ def _detect_research_endpoints(rnfl_bottom: list, bmo_endpoints: dict | None) ->
             'confidence_score': 0.0,
             'confidence_reason': 'insufficient_usable_rnfl_bottom_points',
             'diagnostics': {
-                'bmo_left_x': left_bmo_x,
-                'bmo_right_x': right_bmo_x,
-                'safety_margin_px': safety_margin,
-                'reasons': fallback_reason + ['insufficient_usable_rnfl_bottom_points'],
+                'bmo_left_x': int(left_bmo_x),
+                'bmo_right_x': int(right_bmo_x),
+                'safety_margin_px': int(safety_margin),
+                'reasons': reasons + ['insufficient_usable_rnfl_bottom_points'],
             },
         }
 
-    smooth_y = _moving_mean(_moving_median(usable_y, 7), 9)
+    signal_profile, signal_stats = _compute_signal_profile(original_image, usable_x, usable_y)
+    initial_band, band_stats = _choose_central_high_signal_band(usable_x, signal_profile)
+    if initial_band is None:
+        reasons.append('no_central_high_signal_band')
+        initial_band = (0, len(usable_x) - 1)
+
+    initial_left, initial_right = initial_band
+    refine_window = int(np.clip(round(0.05 * max(1, usable_x[-1] - usable_x[0])), 6, 20))
+    refined_left = _refine_signal_band_boundary(signal_profile, initial_left, 'left', refine_window, band_stats['threshold'])
+    refined_right = _refine_signal_band_boundary(signal_profile, initial_right, 'right', refine_window, band_stats['threshold'])
+    if refined_left > refined_right:
+        refined_left, refined_right = initial_left, initial_right
+        reasons.append('refinement_inverted_band')
+
+    span = int(usable_x[refined_right] - usable_x[refined_left])
     usable_width = max(1, int(usable_x[-1] - usable_x[0]))
-    central_start_x = usable_x[0] + 0.25 * usable_width
-    central_end_x = usable_x[-1] - 0.25 * usable_width
-    central_indices = np.flatnonzero((usable_x >= central_start_x) & (usable_x <= central_end_x))
-    reasons = list(fallback_reason)
-    if len(central_indices) < 5:
-        reasons.append('central_platform_region_too_small')
-        central_indices = np.arange(len(usable_x))
-
-    central_y = smooth_y[central_indices]
-    platform_window = _odd_clamped_size(round(0.14 * usable_width), 21, 61, len(central_y))
-    if platform_window <= 0:
-        platform_window = max(1, min(len(central_y), 5))
-    best_platform = None
-    for start in range(0, max(1, len(central_y) - platform_window + 1)):
-        window_y = central_y[start:start + platform_window]
-        median_y = float(np.median(window_y))
-        q75, q25 = np.percentile(window_y, [75, 25])
-        iqr_y = float(q75 - q25)
-        slope = float(np.median(np.abs(np.diff(window_y)))) if len(window_y) > 1 else 0.0
-        score = median_y - 0.5 * iqr_y - 0.5 * slope
-        if best_platform is None or score > best_platform['score']:
-            best_platform = {
-                'score': score,
-                'reference_y': median_y,
-                'iqr_y': iqr_y,
-                'slope': slope,
-                'start': int(central_indices[start]),
-                'end': int(central_indices[start + platform_window - 1]),
-            }
-    if best_platform is None:
-        reasons.append('no_central_low_flat_platform')
-        best_platform = {
-            'reference_y': float(np.median(smooth_y)),
-            'iqr_y': float(np.percentile(smooth_y, 75) - np.percentile(smooth_y, 25)),
-            'slope': float(np.median(np.abs(np.diff(smooth_y)))) if len(smooth_y) > 1 else 0.0,
-            'start': int(len(smooth_y) // 3),
-            'end': int((2 * len(smooth_y)) // 3),
-        }
-
-    reference_y = best_platform['reference_y']
-    tol_y = max(3, int(np.ceil(best_platform['iqr_y'] + best_platform['slope'] + 1.0)))
-    max_slope = max(1.0, best_platform['slope'] + 0.5)
-    max_jump = max(2.0, float(np.ceil(best_platform['iqr_y'] + 1.0)))
-    stable_run = min(max(5, int(round(0.03 * usable_width))), len(usable_x))
-    slopes, jumps = _stable_run_diagnostics(smooth_y)
-    platform_bounds = (best_platform['start'], best_platform['end'])
-    left_candidate = _find_stable_entry_candidate(smooth_y, slopes, jumps, reference_y, tol_y, max_slope, max_jump, stable_run, 'left', platform_bounds)
-    right_candidate = _find_stable_entry_candidate(smooth_y, slopes, jumps, reference_y, tol_y, max_slope, max_jump, stable_run, 'right', platform_bounds)
-    if left_candidate is None:
-        reasons.append('left_endpoint_not_stably_detected')
-        left_candidate = 0
-    if right_candidate is None:
-        reasons.append('right_endpoint_not_stably_detected')
-        right_candidate = len(usable_x) - 1
-
-    refine_window = int(np.clip(round(0.05 * usable_width), 8, 20))
-    left_candidate = _refine_endpoint_candidate(left_candidate, smooth_y, slopes, usable_x, reference_y, safety_margin, 'left', refine_window)
-    right_candidate = _refine_endpoint_candidate(right_candidate, smooth_y, slopes, usable_x, reference_y, safety_margin, 'right', refine_window)
-    if left_candidate is None:
-        left_candidate = 0
-    if right_candidate is None:
-        right_candidate = len(usable_x) - 1
-    if left_candidate > right_candidate:
-        left_candidate, right_candidate = 0, len(usable_x) - 1
-        reasons.append('endpoint_order_invalid_after_refinement')
-
-    inside_mean = _slice_mean(smooth_y, left_candidate, right_candidate)
-    left_outer_mean = _slice_mean(smooth_y, 0, max(0, left_candidate - 1))
-    right_outer_mean = _slice_mean(smooth_y, min(len(smooth_y) - 1, right_candidate + 1), len(smooth_y) - 1)
-    if not (left_candidate <= best_platform['start'] and right_candidate >= best_platform['end']):
-        reasons.append('platform_not_fully_covered')
-    if inside_mean is None or left_outer_mean is None or right_outer_mean is None:
-        reasons.append('pair_review_missing_context')
-    elif inside_mean < left_outer_mean or inside_mean < right_outer_mean:
-        reasons.append('central_region_not_lower_flatter_than_outer_walls')
-    boundary_threshold = max(3, safety_margin // 2)
-    if abs(int(usable_x[left_candidate]) - int(usable_x[0])) < boundary_threshold:
-        reasons.append('left_endpoint_too_close_to_bmo_safety_margin')
-    if abs(int(usable_x[-1]) - int(usable_x[right_candidate])) < boundary_threshold:
-        reasons.append('right_endpoint_too_close_to_bmo_safety_margin')
-    platform_center = 0.5 * (usable_x[best_platform['start']] + usable_x[best_platform['end']])
-    left_distance = max(1.0, platform_center - usable_x[left_candidate])
-    right_distance = max(1.0, usable_x[right_candidate] - platform_center)
-    if max(left_distance / right_distance, right_distance / left_distance) > 2.5:
+    center_x = 0.5 * float(usable_x[0] + usable_x[-1])
+    left_distance = max(1.0, center_x - float(usable_x[refined_left]))
+    right_distance = max(1.0, float(usable_x[refined_right]) - center_x)
+    central_overlap = max(
+        0.0,
+        min(float(usable_x[refined_right]), band_stats['central_focus_end_x']) - max(float(usable_x[refined_left]), band_stats['central_focus_start_x']),
+    )
+    hard_reasons = [reason for reason in reasons]
+    central_focus_width = max(1.0, float(band_stats['central_focus_end_x'] - band_stats['central_focus_start_x']))
+    if span < max(6, int(round(0.05 * usable_width))):
+        hard_reasons.append('endpoint_distance_collapses_toward_center')
+    if central_overlap < max(6.0, 0.08 * central_focus_width):
+        hard_reasons.append('band_does_not_cover_central_region')
+    if max(left_distance / right_distance, right_distance / left_distance) > 4.0:
         reasons.append('endpoint_pair_grossly_imbalanced')
-    span_y = smooth_y[left_candidate:right_candidate + 1]
-    span_slopes = slopes[left_candidate:right_candidate + 1]
-    side_wall_mask = (span_y < reference_y - tol_y - 2) & (span_slopes > max_slope)
-    if np.any(side_wall_mask):
-        longest = 0
-        current = 0
-        for value in side_wall_mask:
-            if value:
-                current += 1
-                longest = max(longest, current)
-            else:
-                current = 0
-        if longest >= stable_run:
-            reasons.append('side_wall_residue_remains_between_endpoints')
-    if len(usable_x) < int(0.5 * usable_width):
-        reasons.append('rnfl_bottom_too_sparse_for_stable_detection')
 
+    inner_window = max(3, int(round(max(1, refined_right - refined_left) * 0.15)))
+    center_window_start = refined_left + max(0, (refined_right - refined_left) // 3)
+    center_window_end = refined_right - max(0, (refined_right - refined_left) // 3)
+    central_mean_y = _mean_segment(usable_y, center_window_start, center_window_end)
+    left_inner_mean = _mean_segment(usable_y, refined_left, refined_left + inner_window)
+    right_inner_mean = _mean_segment(usable_y, refined_right - inner_window, refined_right)
+    if central_mean_y is not None and left_inner_mean is not None and right_inner_mean is not None:
+        if (central_mean_y - left_inner_mean) > 8.0 or (central_mean_y - right_inner_mean) > 8.0:
+            reasons.append('side_wall_residue_remains_between_endpoints')
+
+    left_point = [int(usable_x[refined_left]), int(round(usable_y[refined_left]))]
+    right_point = [int(usable_x[refined_right]), int(round(usable_y[refined_right]))]
     return {
-        'left_endpoint_auto': [int(usable_x[left_candidate]), int(round(usable_y[left_candidate]))],
-        'right_endpoint_auto': [int(usable_x[right_candidate]), int(round(usable_y[right_candidate]))],
-        'confidence_flag': 'high' if not reasons else 'low',
-        'confidence_score': float(np.clip(1.0 - 0.15 * len(reasons), 0.0, 1.0)),
-        'confidence_reason': 'auto_detection_ok' if not reasons else '; '.join(reasons),
+        'left_endpoint_auto': left_point,
+        'right_endpoint_auto': right_point,
+        'confidence_flag': 'high' if not hard_reasons else 'low',
+        'confidence_score': float(np.clip(1.0 - 0.15 * len(hard_reasons), 0.0, 1.0)),
+        'confidence_reason': 'auto_detection_ok' if not hard_reasons else '; '.join(hard_reasons),
         'diagnostics': {
             'bmo_left_x': int(left_bmo_x),
             'bmo_right_x': int(right_bmo_x),
             'safety_margin_px': int(safety_margin),
-            'platform_reference_y': float(reference_y),
-            'platform_start_x': int(usable_x[best_platform['start']]),
-            'platform_end_x': int(usable_x[best_platform['end']]),
-            'platform_iqr_y': float(best_platform['iqr_y']),
-            'platform_slope': float(best_platform['slope']),
-            'stable_run': int(stable_run),
-            'reasons': reasons,
+            'signal_threshold': band_stats['threshold'],
+            'vertical_half_window_px': signal_stats['vertical_half_window_px'],
+            'signal_profile_median': signal_stats['signal_profile_median'],
+            'signal_profile_q80': signal_stats['signal_profile_q80'],
+            'central_focus_start_x': band_stats['central_focus_start_x'],
+            'central_focus_end_x': band_stats['central_focus_end_x'],
+            'initial_band_start_x': int(usable_x[initial_left]),
+            'initial_band_end_x': int(usable_x[initial_right]),
+            'refined_band_start_x': int(usable_x[refined_left]),
+            'refined_band_end_x': int(usable_x[refined_right]),
+            'candidate_bands': band_stats['central_band_candidates'],
+            'review_notes': reasons,
+            'confidence_reasons': hard_reasons,
         },
     }
 
@@ -1079,12 +1086,13 @@ def _write_json(path: Path, payload, compact=False) -> None:
             json.dump(payload, handle, indent=2)
 
 
-def _write_labelme_review_json(path: Path, image_path: Path, image_shape: tuple, left_point: list, right_point: list) -> None:
+def _write_labelme_review_json(path: Path, image_path: str, image_shape: tuple, left_point: list, right_point: list) -> None:
     payload = {
         'version': '5.5.0',
         'flags': {},
         'shapes': _build_labelme_shapes(left_point, right_point),
-        'imagePath': str(image_path),
+        'imagePath': image_path,
+        'imageData': None,
         'imageHeight': int(image_shape[0]),
         'imageWidth': int(image_shape[1]),
     }
@@ -1114,7 +1122,7 @@ def _slice_rnfl_segment(rnfl_bottom: list, left_point: list, right_point: list) 
     return [point for point in rnfl_bottom if left_x <= int(point[0]) <= right_x]
 
 
-def _extract_workflow_structural_slice(slice_case: XuLingxiSlice, mask_2d: np.ndarray, scan_index: int) -> dict:
+def _extract_workflow_structural_slice(slice_case: XuLingxiSlice, mask_2d: np.ndarray, original_image: np.ndarray, scan_index: int) -> dict:
     location = _dummy_radial_location(slice_case.image_shape)
     extraction = _extract_scan_coordinates(
         scan_id=f'OCT-0_{scan_index}',
@@ -1131,7 +1139,7 @@ def _extract_workflow_structural_slice(slice_case: XuLingxiSlice, mask_2d: np.nd
         if metadata_bmo is not None:
             bmo_endpoints = metadata_bmo
             bmo_source = 'metadata_fallback'
-    endpoint_detection = _detect_research_endpoints(scan_payload['rnfl_bottom'], bmo_endpoints)
+    endpoint_detection = _detect_research_endpoints(scan_payload['rnfl_bottom'], bmo_endpoints, original_image)
     return {
         'stem': slice_case.stem,
         'scan_id': scan_payload['scan_id'],
@@ -1142,7 +1150,6 @@ def _extract_workflow_structural_slice(slice_case: XuLingxiSlice, mask_2d: np.nd
             'weicai': str(slice_case.weicai_path),
             'metadata': str(slice_case.metadata_path),
         },
-        'metadata': slice_case.metadata,
         'ilm': scan_payload['ilm'],
         'rnfl_top': scan_payload['rnfl_top'],
         'rnfl_bottom': scan_payload['rnfl_bottom'],
@@ -1157,12 +1164,37 @@ def _extract_workflow_structural_slice(slice_case: XuLingxiSlice, mask_2d: np.nd
     }
 
 
+def _resolve_review_bundle_dir(output_root_path: Path) -> Path:
+    return output_root_path / 'review_bundle'
+
+
+def _copy_review_bundle_image(source_path: Path, destination_path: Path) -> None:
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source_path, destination_path)
+
+
+def _load_existing_qc_selection(qc_selection_path: Path, expected_stems: list[str]) -> str | None:
+    if not qc_selection_path.exists():
+        return None
+    try:
+        with qc_selection_path.open('r', encoding='utf-8') as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if payload.get('matched_stems') != expected_stems:
+        return None
+    selected_stem = payload.get('selected_stem')
+    if selected_stem not in expected_stems:
+        return None
+    return selected_stem
+
+
 def export_xu_lingxi_stage1(input_root=None, nnunet_results_root=None, output_root=None) -> dict:
     verify_workflow_dependencies()
     case = _load_xu_lingxi_case(input_root)
     output_root_path = _resolve_workflow_output_root(output_root)
     stage1_structural_dir = output_root_path / 'stage1' / 'structural'
-    review_dir = output_root_path / 'review_package' / 'labelme'
+    review_dir = _resolve_review_bundle_dir(output_root_path)
     qc_dir = output_root_path / 'qc'
     weights_path = _resolve_workflow_weights_path(nnunet_results_root)
     qc_dir.mkdir(parents=True, exist_ok=True)
@@ -1173,14 +1205,17 @@ def export_xu_lingxi_stage1(input_root=None, nnunet_results_root=None, output_ro
 
     slice_results = []
     for index, slice_case in enumerate(case.slices):
-        structural_result = _extract_workflow_structural_slice(slice_case, segmentation[index], index)
+        structural_result = _extract_workflow_structural_slice(slice_case, segmentation[index], image_stack[index], index)
         structural_result['preprocessing'] = preprocessing[index]
         review_json_path = review_dir / f'{slice_case.stem}.json'
+        review_image_path = review_dir / f'{slice_case.stem}.png'
         structural_result['review_json_path'] = str(review_json_path)
+        structural_result['review_image_path'] = str(review_image_path)
         slice_results.append(structural_result)
+        _copy_review_bundle_image(slice_case.weicai_path, review_image_path)
         _write_labelme_review_json(
             review_json_path,
-            slice_case.weicai_path,
+            review_image_path.name,
             slice_case.image_shape,
             structural_result['left_endpoint_auto'],
             structural_result['right_endpoint_auto'],
@@ -1203,7 +1238,13 @@ def export_xu_lingxi_stage1(input_root=None, nnunet_results_root=None, output_ro
     stage1_structural_dir.mkdir(parents=True, exist_ok=True)
     np.save(segmentation_stack_path, segmentation)
 
-    selection_index = random.Random(f'{case.case_id}:qc').randrange(len(case.slices))
+    qc_selection_path = qc_dir / 'qc_selection.json'
+    selected_stem = _load_existing_qc_selection(qc_selection_path, case.stems)
+    if selected_stem is None:
+        selection_index = random.Random(f'{case.case_id}:qc').randrange(len(case.slices))
+        selected_stem = case.slices[selection_index].stem
+    else:
+        selection_index = case.stems.index(selected_stem)
     qc_result = slice_results[selection_index]
     qc_path = qc_dir / f'{qc_result["stem"]}.workflow_qc.png'
     _render_qc_image(
@@ -1219,8 +1260,15 @@ def export_xu_lingxi_stage1(input_root=None, nnunet_results_root=None, output_ro
         },
         qc_path,
     )
-    qc_selection_path = qc_dir / 'qc_selection.json'
-    _write_json(qc_selection_path, {'selected_stem': qc_result['stem'], 'qc_image_path': str(qc_path)}, compact=False)
+    _write_json(
+        qc_selection_path,
+        {
+            'selected_stem': qc_result['stem'],
+            'qc_image_path': str(qc_path),
+            'matched_stems': case.stems,
+        },
+        compact=False,
+    )
 
     return {
         'workflow_stage': 'stage1',
@@ -1248,7 +1296,9 @@ def _review_stems_from_dir(review_dir: Path) -> dict:
     return _collect_stems(review_dir, '*.json')
 
 
-def export_xu_lingxi_stage2(input_root=None, output_root=None) -> dict:
+def export_xu_lingxi_stage2(input_root=None, output_root=None, review_complete=False) -> dict:
+    if not review_complete:
+        raise CoordinateExportError('Stage 2 requires the explicit --review-complete flag.')
     case = _load_xu_lingxi_case(input_root)
     output_root_path = _resolve_workflow_output_root(output_root)
     stage1_results, stage1_manifest_path = _load_stage1_results(output_root_path)
@@ -1257,7 +1307,11 @@ def export_xu_lingxi_stage2(input_root=None, output_root=None) -> dict:
     if case_stems != expected_stems:
         _raise_stem_set_mismatch('stage1', expected_stems, 'inputs', case_stems)
 
-    review_dir = output_root_path / 'review_package' / 'labelme'
+    review_dir = _resolve_review_bundle_dir(output_root_path)
+    review_png_paths = _collect_stems(review_dir, '*.png')
+    review_png_stems = set(review_png_paths)
+    if review_png_stems != expected_stems:
+        _raise_stem_set_mismatch('expected_reviews', expected_stems, 'review_bundle_pngs', review_png_stems)
     reviewed_paths = _review_stems_from_dir(review_dir)
     reviewed_stems = set(reviewed_paths)
     if reviewed_stems != expected_stems:
@@ -1347,6 +1401,7 @@ def main(argv=None) -> int:
     parser.add_argument('--nnunet-results-root', default=str(XU_LINGXI_NNUNET_RESULTS_ROOT))
     parser.add_argument('--output-root', default=str(_default_xu_lingxi_output_root()))
     parser.add_argument('--verify-runtime-deps', action='store_true')
+    parser.add_argument('--review-complete', action='store_true')
     parser.add_argument('--sample-dir', default=None)
     parser.add_argument('--segmentation-path', default=None)
     parser.add_argument('--weights-path', default=None)
@@ -1370,6 +1425,7 @@ def main(argv=None) -> int:
             result = export_xu_lingxi_stage2(
                 input_root=args.input_root,
                 output_root=args.output_root,
+                review_complete=args.review_complete,
             )
         else:
             result = export_target_coordinates(

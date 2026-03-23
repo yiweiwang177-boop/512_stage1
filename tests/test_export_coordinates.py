@@ -11,6 +11,7 @@ from PIL import Image
 from oct_onh.export_coordinates import (
     SegmentationSourceError,
     _build_scan_object,
+    _detect_research_endpoints,
     _extract_boundary_curves,
     _load_xu_lingxi_case,
     _resolve_workflow_weights_path,
@@ -260,6 +261,23 @@ class ExportCoordinatesTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, 'Stem mismatch between originals and weicai'):
             _load_xu_lingxi_case(case_root)
 
+    def test_signal_detector_uses_tight_rnfl_lower_boundary_window_and_central_band(self):
+        rnfl_bottom = [[x, 10] for x in range(4, 28)]
+        bmo_endpoints = {'left': [4, 10], 'right': [27, 10]}
+        image = np.full((32, 32), 30, dtype=np.uint8)
+        image[8:13, 12:20] = 180
+        image[20:30, 6:9] = 255
+        image[10, 6] = 255
+
+        result = _detect_research_endpoints(rnfl_bottom, bmo_endpoints, image)
+
+        self.assertEqual(result['left_endpoint_auto'][1], 10)
+        self.assertEqual(result['right_endpoint_auto'][1], 10)
+        self.assertGreaterEqual(result['left_endpoint_auto'][0], 12)
+        self.assertLessEqual(result['right_endpoint_auto'][0], 20)
+        self.assertGreaterEqual(result['diagnostics']['vertical_half_window_px'], 4)
+        self.assertIn('candidate_bands', result['diagnostics'])
+
     def test_workflow_stage1_converts_rgb_originals_to_grayscale_in_memory(self):
         case_root = self._create_xu_lingxi_case_dir()
         output_root = self._case_dir() / 'outputs'
@@ -299,8 +317,11 @@ class ExportCoordinatesTests(unittest.TestCase):
         self.assertIn('left_endpoint_auto', first_slice)
         self.assertIn('right_endpoint_auto', first_slice)
         labelme_path = Path(first_slice['review_json_path'])
+        review_png_path = Path(first_slice['review_image_path'])
         labelme = json.loads(labelme_path.read_text(encoding='utf-8'))
-        self.assertNotIn('imageData', labelme)
+        self.assertTrue(review_png_path.exists())
+        self.assertIsNone(labelme['imageData'])
+        self.assertEqual(labelme['imagePath'], '001.png')
         self.assertEqual([shape['label'] for shape in labelme['shapes']], ['left_endpoint', 'right_endpoint'])
         self.assertTrue(Path(result['qc_image_path']).exists())
 
@@ -315,7 +336,18 @@ class ExportCoordinatesTests(unittest.TestCase):
         review_dir = Path(stage1_result['review_package_dir'])
         (review_dir / '012.json').unlink()
         with self.assertRaisesRegex(Exception, 'Stem mismatch between expected_reviews and reviewed_jsons'):
-            export_xu_lingxi_stage2(input_root=case_root, output_root=output_root)
+            export_xu_lingxi_stage2(input_root=case_root, output_root=output_root, review_complete=True)
+
+    def test_workflow_stage2_requires_review_complete_flag(self):
+        case_root = self._create_xu_lingxi_case_dir()
+        output_root = self._case_dir() / 'outputs'
+        segmentation = self._workflow_segmentation()
+        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=case_root / 'weights'), \
+             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', return_value=segmentation):
+            export_xu_lingxi_stage1(input_root=case_root, output_root=output_root)
+        with self.assertRaisesRegex(Exception, 'requires the explicit --review-complete flag'):
+            export_xu_lingxi_stage2(input_root=case_root, output_root=output_root, review_complete=False)
 
     def test_workflow_stage2_marks_manual_only_when_points_change_and_does_not_rerun_inference(self):
         case_root = self._create_xu_lingxi_case_dir()
@@ -333,7 +365,7 @@ class ExportCoordinatesTests(unittest.TestCase):
         first_review.write_text(json.dumps(review_payload, indent=2), encoding='utf-8')
 
         with mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', side_effect=AssertionError('should not rerun inference')):
-            stage2_result = export_xu_lingxi_stage2(input_root=case_root, output_root=output_root)
+            stage2_result = export_xu_lingxi_stage2(input_root=case_root, output_root=output_root, review_complete=True)
 
         final_payload = json.loads(Path(stage2_result['stage2_results_path']).read_text(encoding='utf-8'))
         first_slice = next(item for item in final_payload['slices'] if item['stem'] == '001')
@@ -343,6 +375,29 @@ class ExportCoordinatesTests(unittest.TestCase):
         export_payload = json.loads(Path(stage2_result['final_export_path']).read_text(encoding='utf-8'))
         export_first = next(item for item in export_payload['scans'] if item['scan_id'] == first_slice['scan_id'])
         self.assertIn('rnfl_research_segment', export_first)
+
+    def test_workflow_stage1_reuses_existing_qc_selection(self):
+        case_root = self._create_xu_lingxi_case_dir()
+        output_root = self._case_dir() / 'outputs'
+        segmentation = self._workflow_segmentation()
+        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=case_root / 'weights'), \
+             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', return_value=segmentation):
+            export_xu_lingxi_stage1(input_root=case_root, output_root=output_root)
+        qc_selection_path = output_root / 'qc' / 'qc_selection.json'
+        qc_selection_path.write_text(
+            json.dumps({
+                'selected_stem': '003',
+                'qc_image_path': str(output_root / 'qc' / '003.workflow_qc.png'),
+                'matched_stems': [f'{index:03d}' for index in range(1, 13)],
+            }, indent=2),
+            encoding='utf-8',
+        )
+        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=case_root / 'weights'), \
+             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', return_value=segmentation):
+            result = export_xu_lingxi_stage1(input_root=case_root, output_root=output_root)
+        self.assertTrue(str(result['qc_image_path']).endswith('003.workflow_qc.png'))
 
     def test_workflow_weight_resolution_uses_only_configured_results_subpath(self):
         results_root = self._case_dir() / 'nnUNet_results'
@@ -377,14 +432,14 @@ class ExportCoordinatesTests(unittest.TestCase):
         missing_weicai_stems = set(missing_weicai_stems or ())
         for index in range(1, 13):
             stem = f'{index:03d}'
-            original = np.zeros((24, 32, 3), dtype=np.uint8)
-            original[..., 0] = index
-            original[..., 1] = index + 1
-            original[..., 2] = index + 2
+            original = np.full((24, 32, 3), 25, dtype=np.uint8)
+            original[6:11, 12:20, :] = 180
+            original[18:23, 5:8, :] = 255
+            original[10, 5, :] = 255
             Image.fromarray(original).save(originals_dir / f'{stem}.png')
             if stem not in missing_weicai_stems:
                 weicai = np.zeros((24, 32, 3), dtype=np.uint8)
-                weicai[..., 1] = index
+                weicai[..., 1] = 100 + index
                 Image.fromarray(weicai).save(weicai_dir / f'{stem}.png')
             metadata = {
                 'image_name': f'{stem}.png',

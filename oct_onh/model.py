@@ -51,5 +51,12 @@ class ONHSegmentationModel():
         
     def predict(self, im_3d):
         volume_to_predict = np.expand_dims(im_3d/255, 0)
-        result = self.predictor.predict_from_list_of_npy_arrays(volume_to_predict, None, self.props, None)
+        result = self.predictor.predict_from_list_of_npy_arrays(
+            volume_to_predict,
+            None,
+            self.props,
+            None,
+            num_processes=1,
+            num_processes_segmentation_export=1,
+        )
         return result[0]
