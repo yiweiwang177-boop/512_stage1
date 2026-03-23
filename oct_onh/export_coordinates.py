@@ -1234,9 +1234,16 @@ def export_xu_lingxi_stage1(input_root=None, nnunet_results_root=None, output_ro
     }
     stage1_manifest_path = stage1_structural_dir / 'stage1_results.json'
     segmentation_stack_path = stage1_structural_dir / 'segmentation_stack.npy'
+    low_conf_summary_path = stage1_structural_dir / 'low_conf_stems.txt'
     _write_json(stage1_manifest_path, stage1_manifest, compact=False)
     stage1_structural_dir.mkdir(parents=True, exist_ok=True)
     np.save(segmentation_stack_path, segmentation)
+    low_conf_stems = [
+        slice_result['stem']
+        for slice_result in slice_results
+        if slice_result.get('auto_confidence_flag') == 'low'
+    ]
+    low_conf_summary_path.write_text('\n'.join(low_conf_stems), encoding='utf-8')
 
     qc_selection_path = qc_dir / 'qc_selection.json'
     selected_stem = _load_existing_qc_selection(qc_selection_path, case.stems)
@@ -1276,6 +1283,7 @@ def export_xu_lingxi_stage1(input_root=None, nnunet_results_root=None, output_ro
         'output_root': str(output_root_path),
         'stage1_results_path': str(stage1_manifest_path),
         'segmentation_stack_path': str(segmentation_stack_path),
+        'low_conf_summary_path': str(low_conf_summary_path),
         'review_package_dir': str(review_dir),
         'qc_image_path': str(qc_path),
         'qc_selection_path': str(qc_selection_path),

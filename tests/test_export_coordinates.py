@@ -316,6 +316,16 @@ class ExportCoordinatesTests(unittest.TestCase):
         self.assertIn('bmo_endpoints', first_slice)
         self.assertIn('left_endpoint_auto', first_slice)
         self.assertIn('right_endpoint_auto', first_slice)
+        low_conf_summary_path = Path(result['low_conf_summary_path'])
+        expected_low_conf_stems = [
+            item['stem'] for item in stage1_results['slices']
+            if item['auto_confidence_flag'] == 'low'
+        ]
+        self.assertTrue(low_conf_summary_path.exists())
+        self.assertEqual(
+            low_conf_summary_path.read_text(encoding='utf-8').splitlines(),
+            expected_low_conf_stems,
+        )
         labelme_path = Path(first_slice['review_json_path'])
         review_png_path = Path(first_slice['review_image_path'])
         labelme = json.loads(labelme_path.read_text(encoding='utf-8'))
@@ -323,7 +333,48 @@ class ExportCoordinatesTests(unittest.TestCase):
         self.assertIsNone(labelme['imageData'])
         self.assertEqual(labelme['imagePath'], '001.png')
         self.assertEqual([shape['label'] for shape in labelme['shapes']], ['left_endpoint', 'right_endpoint'])
+        self.assertFalse(any(path.name.startswith('low_conf') for path in Path(result['review_package_dir']).iterdir()))
+        self.assertFalse((output_root / 'low_conf_review_bundle').exists())
         self.assertTrue(Path(result['qc_image_path']).exists())
+
+    def test_workflow_stage1_writes_empty_low_conf_summary_when_no_slices_are_low_confidence(self):
+        case_root = self._create_xu_lingxi_case_dir()
+        output_root = self._case_dir() / 'outputs'
+        segmentation = self._workflow_segmentation()
+
+        def fake_structural_slice(slice_case, mask_2d, original_image, scan_index):
+            return {
+                'stem': slice_case.stem,
+                'scan_id': f'OCT-0_{scan_index}',
+                'scan_type': 'radial',
+                'image_shape': list(slice_case.image_shape),
+                'input_paths': {
+                    'original': str(slice_case.original_path),
+                    'weicai': str(slice_case.weicai_path),
+                    'metadata': str(slice_case.metadata_path),
+                },
+                'ilm': [[0, 1], [1, 1]],
+                'rnfl_top': [[0, 1], [1, 1]],
+                'rnfl_bottom': [[0, 2], [1, 2]],
+                'bmo_endpoints': {'left': [0, 2], 'right': [1, 2]},
+                'bmo_source': 'segmentation',
+                'left_endpoint_auto': [0, 2],
+                'right_endpoint_auto': [1, 2],
+                'auto_confidence_flag': 'high',
+                'auto_confidence_score': 1.0,
+                'auto_confidence_reason': 'auto_detection_ok',
+                'endpoint_diagnostics': {},
+            }
+
+        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=case_root / 'weights'), \
+             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', return_value=segmentation), \
+             mock.patch('oct_onh.export_coordinates._extract_workflow_structural_slice', side_effect=fake_structural_slice):
+            result = export_xu_lingxi_stage1(input_root=case_root, output_root=output_root)
+
+        low_conf_summary_path = Path(result['low_conf_summary_path'])
+        self.assertTrue(low_conf_summary_path.exists())
+        self.assertEqual(low_conf_summary_path.read_text(encoding='utf-8'), '')
 
     def test_workflow_stage2_requires_exact_review_stems(self):
         case_root = self._create_xu_lingxi_case_dir()
