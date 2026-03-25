@@ -31,7 +31,6 @@ HEIDELBERG_BSCAN_HEIGHT_MM = 0.0038
 HEIDELBERG_ENFACE_RESOLUTION_MM = 0.0057
 DEFAULT_SAMPLE_ID = 'heidelberg_example'
 LFS_POINTER_PREFIX = b'version https://git-lfs.github.com/spec/v1'
-XU_LINGXI_CASE_ID = 'xu_lingxi'
 XU_LINGXI_EXPECTED_SLICE_COUNT = 12
 XU_LINGXI_INPUT_ROOT = Path(r'D:\oct_shared\data\validation_sets\xu_lingxi')
 XU_LINGXI_NNUNET_RESULTS_ROOT = Path(r'D:\nnUNet_data\nnUNet_results')
@@ -744,7 +743,7 @@ def _load_xu_lingxi_case(input_root=None) -> XuLingxiCase:
             )
         )
     return XuLingxiCase(
-        case_id=XU_LINGXI_CASE_ID,
+        case_id=resolved_root.name,
         input_root=resolved_root,
         originals_dir=originals_dir,
         weicai_dir=weicai_dir,
@@ -1190,106 +1189,13 @@ def _load_existing_qc_selection(qc_selection_path: Path, expected_stems: list[st
 
 
 def export_xu_lingxi_stage1(input_root=None, nnunet_results_root=None, output_root=None) -> dict:
-    verify_workflow_dependencies()
-    case = _load_xu_lingxi_case(input_root)
-    output_root_path = _resolve_workflow_output_root(output_root)
-    stage1_structural_dir = output_root_path / 'stage1' / 'structural'
-    review_dir = _resolve_review_bundle_dir(output_root_path)
-    qc_dir = output_root_path / 'qc'
-    weights_path = _resolve_workflow_weights_path(nnunet_results_root)
-    qc_dir.mkdir(parents=True, exist_ok=True)
+    from oct_onh.stage1_runner import run_stage1
 
-    image_stack, preprocessing = _prepare_inference_image_stack([slice_case.original_path for slice_case in case.slices])
-    segmentation = _run_inference_on_image_stack(image_stack, weights_path)
-    _validate_segmentation_shape(segmentation, case.image_shape[0], case.image_shape[1], len(case.slices))
-
-    slice_results = []
-    for index, slice_case in enumerate(case.slices):
-        structural_result = _extract_workflow_structural_slice(slice_case, segmentation[index], image_stack[index], index)
-        structural_result['preprocessing'] = preprocessing[index]
-        review_json_path = review_dir / f'{slice_case.stem}.json'
-        review_image_path = review_dir / f'{slice_case.stem}.png'
-        structural_result['review_json_path'] = str(review_json_path)
-        structural_result['review_image_path'] = str(review_image_path)
-        slice_results.append(structural_result)
-        _copy_review_bundle_image(slice_case.weicai_path, review_image_path)
-        _write_labelme_review_json(
-            review_json_path,
-            review_image_path.name,
-            slice_case.image_shape,
-            structural_result['left_endpoint_auto'],
-            structural_result['right_endpoint_auto'],
-        )
-
-    stage1_manifest = {
-        'case_id': case.case_id,
-        'input_root': str(case.input_root),
-        'nnunet_results_root': str(Path(nnunet_results_root).expanduser().resolve()) if nnunet_results_root else str(XU_LINGXI_NNUNET_RESULTS_ROOT),
-        'weights_path': str(weights_path),
-        'source': 'nnunet_inference',
-        'matched_stems': case.stems,
-        'slice_count': len(case.slices),
-        'segmentation_shape': [int(value) for value in segmentation.shape],
-        'slices': slice_results,
-    }
-    stage1_manifest_path = stage1_structural_dir / 'stage1_results.json'
-    segmentation_stack_path = stage1_structural_dir / 'segmentation_stack.npy'
-    low_conf_summary_path = stage1_structural_dir / 'low_conf_stems.txt'
-    _write_json(stage1_manifest_path, stage1_manifest, compact=False)
-    stage1_structural_dir.mkdir(parents=True, exist_ok=True)
-    np.save(segmentation_stack_path, segmentation)
-    low_conf_stems = [
-        slice_result['stem']
-        for slice_result in slice_results
-        if slice_result.get('auto_confidence_flag') == 'low'
-    ]
-    low_conf_summary_path.write_text('\n'.join(low_conf_stems), encoding='utf-8')
-
-    qc_selection_path = qc_dir / 'qc_selection.json'
-    selected_stem = _load_existing_qc_selection(qc_selection_path, case.stems)
-    if selected_stem is None:
-        selection_index = random.Random(f'{case.case_id}:qc').randrange(len(case.slices))
-        selected_stem = case.slices[selection_index].stem
-    else:
-        selection_index = case.stems.index(selected_stem)
-    qc_result = slice_results[selection_index]
-    qc_path = qc_dir / f'{qc_result["stem"]}.workflow_qc.png'
-    _render_qc_image(
-        {
-            'scan_id': qc_result['scan_id'],
-            'width_mm': float(abs((qc_result['bmo_endpoints'] or {'left': [0, 0], 'right': [0, 0]})['right'][0] - (qc_result['bmo_endpoints'] or {'left': [0, 0], 'right': [0, 0]})['left'][0])),
-            'ilm': qc_result['ilm'],
-            'rnfl_top': qc_result['rnfl_top'],
-            'rnfl_bottom': qc_result['rnfl_bottom'],
-            'bmo_endpoints': qc_result['bmo_endpoints'],
-            'scan_image_path': qc_result['input_paths']['original'],
-            'selection_reason': 'Deterministic pseudo-random QC slice for workflow review.',
-        },
-        qc_path,
+    return run_stage1(
+        input_root=input_root,
+        stage1_root=output_root,
+        nnunet_results_root=nnunet_results_root,
     )
-    _write_json(
-        qc_selection_path,
-        {
-            'selected_stem': qc_result['stem'],
-            'qc_image_path': str(qc_path),
-            'matched_stems': case.stems,
-        },
-        compact=False,
-    )
-
-    return {
-        'workflow_stage': 'stage1',
-        'case_id': case.case_id,
-        'output_root': str(output_root_path),
-        'stage1_results_path': str(stage1_manifest_path),
-        'segmentation_stack_path': str(segmentation_stack_path),
-        'low_conf_summary_path': str(low_conf_summary_path),
-        'review_package_dir': str(review_dir),
-        'qc_image_path': str(qc_path),
-        'qc_selection_path': str(qc_selection_path),
-        'matched_stems': case.stems,
-        'weights_path': str(weights_path),
-    }
 
 
 def _load_stage1_results(output_root: Path) -> tuple[dict, Path]:
@@ -1304,112 +1210,20 @@ def _review_stems_from_dir(review_dir: Path) -> dict:
     return _collect_stems(review_dir, '*.json')
 
 
-def export_xu_lingxi_stage2(input_root=None, output_root=None, review_complete=False) -> dict:
-    if not review_complete:
-        raise CoordinateExportError('Stage 2 requires the explicit --review-complete flag.')
-    case = _load_xu_lingxi_case(input_root)
-    output_root_path = _resolve_workflow_output_root(output_root)
-    stage1_results, stage1_manifest_path = _load_stage1_results(output_root_path)
-    expected_stems = set(stage1_results.get('matched_stems', []))
-    case_stems = set(case.stems)
-    if case_stems != expected_stems:
-        _raise_stem_set_mismatch('stage1', expected_stems, 'inputs', case_stems)
+def export_xu_lingxi_stage2(input_root=None, output_root=None, review_complete=False, stage1_root=None, stage2_root=None, review_bundle_dir=None) -> dict:
+    del input_root
+    from oct_onh.stage2_runner import run_stage2
 
-    review_dir = _resolve_review_bundle_dir(output_root_path)
-    review_png_paths = _collect_stems(review_dir, '*.png')
-    review_png_stems = set(review_png_paths)
-    if review_png_stems != expected_stems:
-        _raise_stem_set_mismatch('expected_reviews', expected_stems, 'review_bundle_pngs', review_png_stems)
-    reviewed_paths = _review_stems_from_dir(review_dir)
-    reviewed_stems = set(reviewed_paths)
-    if reviewed_stems != expected_stems:
-        _raise_stem_set_mismatch('expected_reviews', expected_stems, 'reviewed_jsons', reviewed_stems)
-
-    final_slices = []
-    export_scans = []
-    for slice_result in stage1_results.get('slices', []):
-        stem = slice_result['stem']
-        review_json_path = reviewed_paths.get(stem)
-        if review_json_path is None:
-            raise CoordinateExportError(f'Missing reviewed JSON file: {review_dir / f"{stem}.json"}')
-        reviewed_points = _read_review_points(review_json_path)
-        auto_left = [int(slice_result['left_endpoint_auto'][0]), int(slice_result['left_endpoint_auto'][1])]
-        auto_right = [int(slice_result['right_endpoint_auto'][0]), int(slice_result['right_endpoint_auto'][1])]
-        final_left = reviewed_points['left_endpoint']
-        final_right = reviewed_points['right_endpoint']
-        endpoint_source = 'manual' if final_left != auto_left or final_right != auto_right else 'auto'
-        rnfl_research_segment = _slice_rnfl_segment(slice_result['rnfl_bottom'], final_left, final_right)
-        final_slice = {
-            **slice_result,
-            'left_endpoint_final': final_left,
-            'right_endpoint_final': final_right,
-            'endpoint_source': endpoint_source,
-            'rnfl_research_segment': rnfl_research_segment,
-            'review_json_path': str(review_json_path),
-        }
-        final_slices.append(final_slice)
-        export_scans.append({
-            'scan_id': slice_result['scan_id'],
-            'scan_type': slice_result['scan_type'],
-            'image_shape': slice_result['image_shape'],
-            'ilm': slice_result['ilm'],
-            'rnfl_top': slice_result['rnfl_top'],
-            'rnfl_bottom': slice_result['rnfl_bottom'],
-            'bmo_endpoints': slice_result['bmo_endpoints'],
-            'rnfl_research_endpoints_auto': {
-                'left': auto_left,
-                'right': auto_right,
-            },
-            'rnfl_research_endpoints_final': {
-                'left': final_left,
-                'right': final_right,
-            },
-            'rnfl_research_endpoint_source': endpoint_source,
-            'rnfl_research_endpoint_confidence': {
-                'flag': slice_result['auto_confidence_flag'],
-                'score': slice_result['auto_confidence_score'],
-                'reason': slice_result['auto_confidence_reason'],
-            },
-            'rnfl_research_segment': rnfl_research_segment,
-        })
-
-    stage2_results = {
-        'case_id': case.case_id,
-        'input_root': str(case.input_root),
-        'stage1_results_path': str(stage1_manifest_path),
-        'matched_stems': stage1_results['matched_stems'],
-        'slice_count': len(final_slices),
-        'slices': final_slices,
-    }
-    stage2_results_path = output_root_path / 'final_reviewed' / 'stage2_results.json'
-    _write_json(stage2_results_path, stage2_results, compact=False)
-
-    final_export = {
-        'sample_id': case.case_id,
-        'source': stage1_results.get('source', 'nnunet_inference'),
-        'scan_count': len(export_scans),
-        'scans': export_scans,
-    }
-    final_export_path = output_root_path / 'final_export' / 'coordinates' / f'{case.case_id}.coordinates.json'
-    _write_json(final_export_path, final_export, compact=True)
-    return {
-        'workflow_stage': 'stage2',
-        'case_id': case.case_id,
-        'output_root': str(output_root_path),
-        'stage2_results_path': str(stage2_results_path),
-        'final_export_path': str(final_export_path),
-        'stage1_results_path': str(stage1_manifest_path),
-    }
+    return run_stage2(
+        stage1_root=stage1_root or output_root,
+        stage2_root=stage2_root or output_root,
+        review_complete=review_complete,
+        review_bundle_dir=review_bundle_dir,
+    )
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Export Heidelberg RNFL/ILM/BMO coordinates.')
-    parser.add_argument('--workflow-stage', choices=('stage1', 'stage2'), default=None)
-    parser.add_argument('--input-root', default=str(XU_LINGXI_INPUT_ROOT))
-    parser.add_argument('--nnunet-results-root', default=str(XU_LINGXI_NNUNET_RESULTS_ROOT))
-    parser.add_argument('--output-root', default=str(_default_xu_lingxi_output_root()))
-    parser.add_argument('--verify-runtime-deps', action='store_true')
-    parser.add_argument('--review-complete', action='store_true')
     parser.add_argument('--sample-dir', default=None)
     parser.add_argument('--segmentation-path', default=None)
     parser.add_argument('--weights-path', default=None)
@@ -1421,31 +1235,16 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.verify_runtime_deps:
-            result = verify_workflow_dependencies()
-        elif args.workflow_stage == 'stage1':
-            result = export_xu_lingxi_stage1(
-                input_root=args.input_root,
-                nnunet_results_root=args.nnunet_results_root,
-                output_root=args.output_root,
-            )
-        elif args.workflow_stage == 'stage2':
-            result = export_xu_lingxi_stage2(
-                input_root=args.input_root,
-                output_root=args.output_root,
-                review_complete=args.review_complete,
-            )
-        else:
-            result = export_target_coordinates(
-                sample_dir=args.sample_dir,
-                segmentation_path=args.segmentation_path,
-                weights_path=args.weights_path,
-                qc=args.qc,
-                output_json_path=args.output_json_path,
-                qc_image_path=args.qc_image_path,
-                compare_baseline=not args.no_compare_baseline,
-                validate=not args.no_validate,
-            )
+        result = export_target_coordinates(
+            sample_dir=args.sample_dir,
+            segmentation_path=args.segmentation_path,
+            weights_path=args.weights_path,
+            qc=args.qc,
+            output_json_path=args.output_json_path,
+            qc_image_path=args.qc_image_path,
+            compare_baseline=not args.no_compare_baseline,
+            validate=not args.no_validate,
+        )
     except CoordinateExportError as exc:
         print(f'ERROR: {exc}')
         return 1
