@@ -1,0 +1,8 @@
+{
+  "cases_root": "cases",
+  "nnunet_results_root": "weights",
+  "force": false,
+  "stage1_root_template": "",
+  "stage2_root_template": "",
+  "review_bundle_dir_template": ""
+}

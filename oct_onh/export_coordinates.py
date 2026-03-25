@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import random
+import re
 import shutil
 import time
 import warnings
@@ -63,26 +64,41 @@ class ScanExtractionResult:
 @dataclass
 class XuLingxiSlice:
     stem: str
+    filename: str
+    slice_stem: str
+    scan_index: int
+    case_key: str
     original_path: Path
     weicai_path: Path
-    metadata_path: Path
+    metadata_path: Path | None
     metadata: dict
+    metadata_present: bool
     image_shape: tuple
 
 
 @dataclass
 class XuLingxiCase:
     case_id: str
+    case_key: str
     input_root: Path
     originals_dir: Path
     weicai_dir: Path
-    metadata_dir: Path
+    metadata_dir: Path | None
     slices: list
     image_shape: tuple
+    metadata_available: bool
+    ordering_mode: str
+    ordered_stems: list
+    ordered_filenames: list
+    identity_hints: dict
 
     @property
     def stems(self) -> list:
         return [slice_case.stem for slice_case in self.slices]
+
+    @property
+    def filenames(self) -> list:
+        return [slice_case.filename for slice_case in self.slices]
 
 
 def export_target_coordinates(
@@ -681,6 +697,10 @@ def _collect_stems(path: Path, pattern: str) -> dict:
     return {item.stem: item for item in sorted(path.glob(pattern))}
 
 
+def _collect_filenames(path: Path, pattern: str) -> dict:
+    return {item.name: item for item in sorted(path.glob(pattern))}
+
+
 def _format_stem_set(values: set) -> list:
     return sorted(str(value) for value in values)
 
@@ -694,62 +714,152 @@ def _raise_stem_set_mismatch(reference_name: str, reference_stems: set, candidat
     )
 
 
+def _slice_scan_index_from_filename(path: Path) -> int:
+    match = re.search(r'_OCT图_(\d+)$', path.stem)
+    if match is None:
+        raise CoordinateExportError(
+            f'Filename does not match required trailing pattern "_OCT图_<number>": {path.name}'
+        )
+    return int(match.group(1))
+
+
+def _slice_case_key_from_filename(path: Path) -> str:
+    match = re.search(r'^(.*)_OCT图_(\d+)$', path.stem)
+    if match is None:
+        raise CoordinateExportError(
+            f'Filename does not match required trailing pattern "_OCT图_<number>": {path.name}'
+        )
+    case_key = match.group(1)
+    if not case_key:
+        raise CoordinateExportError(f'Unable to derive case_key from filename: {path.name}')
+    return case_key
+
+
+def _ordered_workflow_filenames(paths_by_name: dict) -> list[str]:
+    ordering = []
+    for filename, path in paths_by_name.items():
+        scan_index = _slice_scan_index_from_filename(path)
+        ordering.append((scan_index, filename))
+    ordering.sort(key=lambda item: item[0])
+    ordered_scan_indices = [scan_index for scan_index, _ in ordering]
+    expected_indices = list(range(1, XU_LINGXI_EXPECTED_SLICE_COUNT + 1))
+    if ordered_scan_indices != expected_indices:
+        raise CoordinateExportError(
+            f'Expected scan_index values {expected_indices}, found {ordered_scan_indices}.'
+        )
+    return [filename for _, filename in ordering]
+
+
+def _extract_identity_hints(metadata_values: list[dict]) -> dict:
+    hints = {}
+    candidate_keys = {
+        'name': ('name', 'patient_name'),
+        'sex': ('sex', 'gender', 'patient_sex'),
+        'eye_side': ('eye_side', 'eye', 'laterality'),
+    }
+    for output_key, possible_keys in candidate_keys.items():
+        for metadata in metadata_values:
+            for candidate_key in possible_keys:
+                value = metadata.get(candidate_key)
+                if value not in (None, ''):
+                    hints[output_key] = value
+                    break
+            if output_key in hints:
+                break
+    return hints
+
+
 def _load_xu_lingxi_case(input_root=None) -> XuLingxiCase:
     resolved_root = _resolve_workflow_input_root(input_root)
-    originals_dir = resolved_root / 'originals'
-    weicai_dir = resolved_root / 'weicai'
-    metadata_dir = resolved_root / 'metadata'
-    for required_dir in (originals_dir, weicai_dir, metadata_dir):
+    if (resolved_root / 'originals').exists() and (resolved_root / 'weicai').exists():
+        workflow_input_root = resolved_root
+        case_root = resolved_root.parent if resolved_root.name == 'input' else resolved_root
+    elif (resolved_root / 'input' / 'originals').exists() and (resolved_root / 'input' / 'weicai').exists():
+        workflow_input_root = resolved_root / 'input'
+        case_root = resolved_root
+    else:
+        workflow_input_root = resolved_root
+        case_root = resolved_root.parent if resolved_root.name == 'input' else resolved_root
+    originals_dir = workflow_input_root / 'originals'
+    weicai_dir = workflow_input_root / 'weicai'
+    metadata_dir = workflow_input_root / 'metadata'
+    for required_dir in (originals_dir, weicai_dir):
         if not required_dir.exists():
             raise CoordinateExportError(f'Missing required workflow directory: {required_dir}')
 
-    original_paths = _collect_stems(originals_dir, '*.png')
-    weicai_paths = _collect_stems(weicai_dir, '*.png')
-    metadata_paths = _collect_stems(metadata_dir, '*.json')
-    original_stems = set(original_paths)
-    weicai_stems = set(weicai_paths)
-    metadata_stems = set(metadata_paths)
-    if original_stems != weicai_stems:
-        _raise_stem_set_mismatch('originals', original_stems, 'weicai', weicai_stems)
-    if original_stems != metadata_stems:
-        _raise_stem_set_mismatch('originals', original_stems, 'metadata', metadata_stems)
-    if len(original_stems) != XU_LINGXI_EXPECTED_SLICE_COUNT:
+    original_paths = _collect_filenames(originals_dir, '*.png')
+    weicai_paths = _collect_filenames(weicai_dir, '*.png')
+    metadata_available = metadata_dir.exists()
+    metadata_paths = _collect_stems(metadata_dir, '*.json') if metadata_available else {}
+    original_filenames = set(original_paths)
+    weicai_filenames = set(weicai_paths)
+    if original_filenames != weicai_filenames:
+        _raise_stem_set_mismatch('originals', original_filenames, 'weicai', weicai_filenames)
+    if len(original_filenames) != XU_LINGXI_EXPECTED_SLICE_COUNT:
         raise CoordinateExportError(
-            f'Expected exactly {XU_LINGXI_EXPECTED_SLICE_COUNT} matched slices, found {len(original_stems)}.'
+            f'Expected exactly {XU_LINGXI_EXPECTED_SLICE_COUNT} matched slices, found {len(original_filenames)}.'
         )
 
-    ordered_stems = sorted(original_stems)
+    ordered_filenames = _ordered_workflow_filenames(original_paths)
     slices = []
     image_shape = None
-    for stem in ordered_stems:
-        metadata_path = metadata_paths[stem]
-        with metadata_path.open('r', encoding='utf-8') as handle:
-            metadata = json.load(handle)
-        slice_image_shape = _read_png_shape(original_paths[stem])
+    case_keys = set()
+    metadata_values = []
+    ordered_stems = []
+    for filename in ordered_filenames:
+        original_path = original_paths[filename]
+        weicai_path = weicai_paths[filename]
+        scan_index = _slice_scan_index_from_filename(original_path)
+        case_key = _slice_case_key_from_filename(original_path)
+        slice_stem = original_path.stem
+        ordered_stems.append(slice_stem)
+        case_keys.add(case_key)
+        metadata_path = metadata_paths.get(slice_stem)
+        metadata = {}
+        metadata_present = metadata_path is not None and metadata_path.exists()
+        if metadata_present:
+            with metadata_path.open('r', encoding='utf-8') as handle:
+                metadata = json.load(handle)
+            metadata_values.append(metadata)
+        slice_image_shape = _read_png_shape(original_path)
         if image_shape is None:
             image_shape = slice_image_shape
         elif slice_image_shape != image_shape:
             raise CoordinateExportError(
-                f'Inconsistent original image shapes detected: {image_shape} vs {slice_image_shape} for {original_paths[stem]}'
+                f'Inconsistent original image shapes detected: {image_shape} vs {slice_image_shape} for {original_path}'
             )
         slices.append(
             XuLingxiSlice(
-                stem=stem,
-                original_path=original_paths[stem],
-                weicai_path=weicai_paths[stem],
+                stem=slice_stem,
+                filename=filename,
+                slice_stem=slice_stem,
+                scan_index=scan_index,
+                case_key=case_key,
+                original_path=original_path,
+                weicai_path=weicai_path,
                 metadata_path=metadata_path,
                 metadata=metadata,
+                metadata_present=metadata_present,
                 image_shape=slice_image_shape,
             )
         )
+    if len(case_keys) != 1:
+        raise CoordinateExportError(f'Expected a single case_key across 12 slices, found {sorted(case_keys)}.')
+    resolved_case_key = next(iter(case_keys))
     return XuLingxiCase(
-        case_id=resolved_root.name,
-        input_root=resolved_root,
+        case_id=case_root.name,
+        case_key=resolved_case_key,
+        input_root=workflow_input_root,
         originals_dir=originals_dir,
         weicai_dir=weicai_dir,
-        metadata_dir=metadata_dir,
+        metadata_dir=metadata_dir if metadata_available else None,
         slices=slices,
         image_shape=image_shape,
+        metadata_available=metadata_available and any(slice_case.metadata_present for slice_case in slices),
+        ordering_mode='filename_trailing_oct_index',
+        ordered_stems=ordered_stems,
+        ordered_filenames=ordered_filenames,
+        identity_hints=_extract_identity_hints(metadata_values),
     )
 
 
@@ -1141,14 +1251,19 @@ def _extract_workflow_structural_slice(slice_case: XuLingxiSlice, mask_2d: np.nd
     endpoint_detection = _detect_research_endpoints(scan_payload['rnfl_bottom'], bmo_endpoints, original_image)
     return {
         'stem': slice_case.stem,
+        'slice_stem': slice_case.slice_stem,
+        'filename': slice_case.filename,
+        'case_key': slice_case.case_key,
+        'scan_index': slice_case.scan_index,
         'scan_id': scan_payload['scan_id'],
         'scan_type': scan_payload['scan_type'],
         'image_shape': scan_payload['image_shape'],
         'input_paths': {
             'original': str(slice_case.original_path),
             'weicai': str(slice_case.weicai_path),
-            'metadata': str(slice_case.metadata_path),
+            'metadata': str(slice_case.metadata_path) if slice_case.metadata_path is not None else None,
         },
+        'metadata_present': slice_case.metadata_present,
         'ilm': scan_payload['ilm'],
         'rnfl_top': scan_payload['rnfl_top'],
         'rnfl_bottom': scan_payload['rnfl_bottom'],
