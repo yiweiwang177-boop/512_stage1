@@ -2,18 +2,84 @@ import argparse
 import json
 from pathlib import Path
 
+from oct_onh.excel_manifest import load_excel_manifest, parse_group_directory_map
 from oct_onh.stage1_runner import run_stage1
 from oct_onh.stage2_runner import run_stage2
 from oct_onh.workflow_contract import (
+    DEFAULT_BATCH_STAGE1_ROOT,
+    DEFAULT_BATCH_STAGE2_ROOT,
     DEFAULT_CONFIG_PATH,
-    DEFAULT_NNUNET_RESULTS_ROOT,
     build_batch_manifest,
     load_json_config,
     read_json,
     resolve_bool_priority,
+    resolve_output_root,
     resolve_priority_value,
+    resolve_weights_root,
     write_batch_manifest,
 )
+
+
+def _format_stage_root(template: str | None, default_root: Path, case_id: str) -> str:
+    if template:
+        return str(Path(template.format(case_id=case_id)).expanduser().resolve())
+    return str((default_root / case_id).resolve())
+
+
+def _batch_output_root(output_root=None) -> Path:
+    return resolve_output_root(output_root)
+
+
+def _stage1_manifest_entry(result: dict, manifest_case, stage1_root: str, stage2_root: str, low_confidence: bool) -> dict:
+    return {
+        'case_id': result['case_id'],
+        'case_key': result.get('case_key'),
+        'patient_name': manifest_case.patient_name,
+        'patient_id': manifest_case.patient_id,
+        'laterality': manifest_case.laterality,
+        'diagnosis': manifest_case.diagnosis,
+        'stage_label': manifest_case.stage,
+        'source_excel': manifest_case.source_excel,
+        'source_row_index': manifest_case.source_row_index,
+        'input_root': None,
+        'stage': 'stage1',
+        'status': 'completed',
+        'stage1_root': stage1_root,
+        'stage2_root': stage2_root,
+        'stage_root': stage1_root,
+        'low_confidence': low_confidence,
+        'manual_review_pending': True,
+        'manual_review_pending_reason': 'stage1_completed_waiting_for_manual_review',
+        'error_message': None,
+        'skipped': result.get('skipped', False),
+    }
+
+
+def _load_case_list(case_list_path: str) -> list[dict]:
+    payload = read_json(Path(case_list_path).expanduser().resolve())
+    if isinstance(payload, dict):
+        payload = payload.get('cases')
+    if not isinstance(payload, list):
+        raise ValueError('Case list JSON must be an array or an object with a "cases" array.')
+    jobs = []
+    for item in payload:
+        if not isinstance(item, dict):
+            raise ValueError('Each case list item must be an object.')
+        stage1_root = item.get('stage1_root') or item.get('stage_root')
+        stage2_root = item.get('stage2_root')
+        if not stage1_root:
+            raise ValueError('Case list item missing required key: stage1_root')
+        if not stage2_root:
+            case_id = item.get('case_id') or Path(stage1_root).name
+            stage2_root = str((resolve_output_root() / 'stage2' / case_id).resolve())
+        jobs.append({
+            **item,
+            'case_id': item.get('case_id') or Path(stage1_root).name,
+            'stage1_root': stage1_root,
+            'stage2_root': stage2_root,
+            'review_bundle_dir': item.get('review_bundle_dir'),
+        })
+    return jobs
 
 
 def _case_dir_case_job(case_dir: Path, stage1_root_template=None, stage2_root_template=None, review_bundle_dir_template=None) -> dict:
@@ -27,32 +93,6 @@ def _case_dir_case_job(case_dir: Path, stage1_root_template=None, stage2_root_te
         'stage2_root': str(Path(stage2_root_template.format(case_id=case_id)).resolve()) if stage2_root_template else str((case_dir / 'artifacts' / 'stage2').resolve()),
         'review_bundle_dir': str(Path(review_bundle_dir_template.format(case_id=case_id)).resolve()) if review_bundle_dir_template else None,
     }
-
-
-def _load_case_list(case_list_path: str) -> list[dict]:
-    payload = read_json(Path(case_list_path).expanduser().resolve())
-    if not isinstance(payload, list):
-        raise ValueError('Case list JSON must be an array.')
-    jobs = []
-    for item in payload:
-        if not isinstance(item, dict):
-            raise ValueError('Each case list item must be an object.')
-        if 'case_dir' in item and item['case_dir']:
-            case_dir = Path(item['case_dir']).expanduser().resolve()
-            job = _case_dir_case_job(
-                case_dir=case_dir,
-                stage1_root_template=item.get('stage1_root_template'),
-                stage2_root_template=item.get('stage2_root_template'),
-                review_bundle_dir_template=item.get('review_bundle_dir_template'),
-            )
-            jobs.append({**job, **{k: v for k, v in item.items() if k not in job}})
-            continue
-        required = ('case_id', 'input_root', 'stage1_root', 'stage2_root')
-        missing = [key for key in required if not item.get(key)]
-        if missing:
-            raise ValueError(f'Case list item missing required keys: {missing}')
-        jobs.append(item)
-    return jobs
 
 
 def discover_case_jobs(cases_root=None, case_list_path=None, stage1_root_template=None, stage2_root_template=None, review_bundle_dir_template=None) -> list[dict]:
@@ -85,61 +125,71 @@ def _read_low_confidence_flag(stage1_root: Path) -> bool:
     return bool(payload.get('low_confidence_slices'))
 
 
-def _batch_output_root(cases_root, case_list_path) -> Path:
-    if cases_root is not None:
-        return Path(cases_root).expanduser().resolve()
-    return Path(case_list_path).expanduser().resolve().parent
+def run_stage1_batch(
+    excel_files=None,
+    excel_dir=None,
+    group_root=None,
+    group_directory_map=None,
+    stage1_root=None,
+    stage1_root_template=None,
+    stage2_root_template=None,
+    nnunet_results_root=None,
+    force=False,
+) -> dict:
+    manifest_cases = load_excel_manifest(excel_files=excel_files, excel_dir=excel_dir)
+    default_stage1_root = resolve_output_root() / 'stage1'
+    default_stage2_root = resolve_output_root() / 'stage2'
+    if stage1_root is not None and len(manifest_cases) != 1:
+        raise ValueError('--stage1-root can only be used when the Excel manifest resolves to exactly one case.')
 
-
-def run_stage1_batch(cases_root=None, case_list_path=None, stage1_root_template=None, stage2_root_template=None, review_bundle_dir_template=None, nnunet_results_root=None, force=False) -> dict:
-    jobs = discover_case_jobs(cases_root, case_list_path, stage1_root_template, stage2_root_template, review_bundle_dir_template)
-    manifest_cases = []
+    manifest_entries = []
     failures = 0
-    for job in jobs:
+    for manifest_case in manifest_cases:
+        resolved_stage1_root = str(Path(stage1_root).expanduser().resolve()) if stage1_root else _format_stage_root(stage1_root_template, default_stage1_root, manifest_case.case_id)
+        resolved_stage2_root = _format_stage_root(stage2_root_template, default_stage2_root, manifest_case.case_id)
         try:
             result = run_stage1(
-                input_root=job['input_root'],
-                stage1_root=job['stage1_root'],
+                manifest_case=manifest_case,
+                group_root=group_root,
+                group_directory_map=group_directory_map,
+                stage1_root=resolved_stage1_root,
                 nnunet_results_root=nnunet_results_root,
                 force=force,
             )
-            low_confidence = _read_low_confidence_flag(Path(job['stage1_root']))
-            manifest_cases.append({
-                'case_id': result['case_id'],
-                'case_key': result.get('case_key'),
-                'input_root': str(job['input_root']),
-                'stage': 'stage1',
-                'status': 'completed',
-                'stage_root': str(job['stage1_root']),
-                'low_confidence': low_confidence,
-                'manual_review_pending': True,
-                'manual_review_pending_reason': 'stage1_completed_waiting_for_manual_review',
-                'error_message': None,
-                'skipped': result.get('skipped', False),
-            })
+            low_confidence = _read_low_confidence_flag(Path(resolved_stage1_root))
+            manifest_entries.append(_stage1_manifest_entry(result, manifest_case, resolved_stage1_root, resolved_stage2_root, low_confidence))
         except Exception as exc:
             failures += 1
-            manifest_cases.append({
-                'case_id': job.get('case_id') or Path(job['input_root']).name,
+            manifest_entries.append({
+                'case_id': manifest_case.case_id,
                 'case_key': None,
-                'input_root': str(job['input_root']),
+                'patient_name': manifest_case.patient_name,
+                'patient_id': manifest_case.patient_id,
+                'laterality': manifest_case.laterality,
+                'diagnosis': manifest_case.diagnosis,
+                'stage_label': manifest_case.stage,
+                'source_excel': manifest_case.source_excel,
+                'source_row_index': manifest_case.source_row_index,
+                'input_root': None,
                 'stage': 'stage1',
                 'status': 'failed',
-                'stage_root': str(job['stage1_root']),
+                'stage1_root': resolved_stage1_root,
+                'stage2_root': resolved_stage2_root,
+                'stage_root': resolved_stage1_root,
                 'low_confidence': False,
                 'manual_review_pending': False,
                 'manual_review_pending_reason': None,
                 'error_message': str(exc),
                 'skipped': False,
             })
-    manifest = build_batch_manifest('stage1', manifest_cases)
-    manifest_path = write_batch_manifest(_batch_output_root(cases_root, case_list_path), 'stage1', manifest)
+    manifest = build_batch_manifest('stage1', manifest_entries)
+    manifest_path = write_batch_manifest(_batch_output_root(), 'stage1', manifest)
     return {
         'stage': 'stage1',
-        'case_count': len(manifest_cases),
+        'case_count': len(manifest_entries),
         'failure_count': failures,
         'batch_manifest_path': str(manifest_path),
-        'cases': manifest_cases,
+        'cases': manifest_entries,
     }
 
 
@@ -160,15 +210,23 @@ def run_stage2_batch(cases_root=None, case_list_path=None, stage1_root_template=
             manifest_cases.append({
                 'case_id': result['case_id'],
                 'case_key': result.get('case_key'),
-                'input_root': str(job['input_root']),
+                'patient_name': stage3_ready.get('patient_name'),
+                'patient_id': stage3_ready.get('patient_id'),
+                'laterality': stage3_ready.get('laterality'),
+                'diagnosis': stage3_ready.get('diagnosis'),
+                'stage_label': stage3_ready.get('stage'),
+                'input_root': job.get('input_root'),
                 'stage': 'stage2',
                 'status': 'completed',
+                'stage1_root': str(job['stage1_root']),
+                'stage2_root': str(job['stage2_root']),
                 'stage_root': str(job['stage2_root']),
                 'low_confidence': bool(stage3_ready.get('low_confidence_present')),
                 'manual_review_pending': False,
                 'manual_review_pending_reason': None,
                 'error_message': None,
                 'skipped': result.get('skipped', False),
+                'stage3_ready_path': result['stage3_ready_path'],
             })
         except Exception as exc:
             failures += 1
@@ -179,9 +237,16 @@ def run_stage2_batch(cases_root=None, case_list_path=None, stage1_root_template=
             manifest_cases.append({
                 'case_id': job.get('case_id') or Path(job['stage1_root']).name,
                 'case_key': None,
-                'input_root': str(job['input_root']),
+                'patient_name': job.get('patient_name'),
+                'patient_id': job.get('patient_id'),
+                'laterality': job.get('laterality'),
+                'diagnosis': job.get('diagnosis'),
+                'stage_label': job.get('stage_label'),
+                'input_root': job.get('input_root'),
                 'stage': 'stage2',
                 'status': 'failed',
+                'stage1_root': str(job['stage1_root']),
+                'stage2_root': str(job['stage2_root']),
                 'stage_root': str(job['stage2_root']),
                 'low_confidence': False,
                 'manual_review_pending': manual_review_pending_reason is not None,
@@ -190,7 +255,7 @@ def run_stage2_batch(cases_root=None, case_list_path=None, stage1_root_template=
                 'skipped': False,
             })
     manifest = build_batch_manifest('stage2', manifest_cases)
-    manifest_path = write_batch_manifest(_batch_output_root(cases_root, case_list_path), 'stage2', manifest)
+    manifest_path = write_batch_manifest(_batch_output_root(), 'stage2', manifest)
     return {
         'stage': 'stage2',
         'case_count': len(manifest_cases),
@@ -200,9 +265,27 @@ def run_stage2_batch(cases_root=None, case_list_path=None, stage1_root_template=
     }
 
 
-def _resolve_batch_args(args, stage_name: str) -> dict:
+def _resolve_stage1_batch_args(args) -> dict:
     config = load_json_config(args.config)
-    resolved = {
+    group_directory_map = parse_group_directory_map(
+        args.group_directory_map if args.group_directory_map is not None else config.get('group_directory_map')
+    )
+    return {
+        'excel_files': args.excel_file or config.get('excel_files'),
+        'excel_dir': args.excel_dir if args.excel_dir is not None else config.get('excel_dir'),
+        'group_root': resolve_priority_value(args.group_root, config, 'group_root', 'OCT_DATA_ROOT', None),
+        'group_directory_map': group_directory_map,
+        'stage1_root': resolve_priority_value(args.stage1_root, config, 'stage1_root', 'OCT_ONH_STAGE1_ROOT', None),
+        'stage1_root_template': resolve_priority_value(args.stage1_root_template, config, 'stage1_root_template', 'OCT_ONH_STAGE1_ROOT_TEMPLATE', None),
+        'stage2_root_template': resolve_priority_value(args.stage2_root_template, config, 'stage2_root_template', 'OCT_ONH_STAGE2_ROOT_TEMPLATE', None),
+        'nnunet_results_root': resolve_priority_value(args.nnunet_results_root, config, 'nnunet_results_root', 'OCT_WEIGHTS_ROOT', str(resolve_weights_root())),
+        'force': resolve_bool_priority(args.force, config, 'force', 'OCT_ONH_FORCE', False),
+    }
+
+
+def _resolve_stage2_batch_args(args) -> dict:
+    config = load_json_config(args.config)
+    return {
         'cases_root': resolve_priority_value(args.cases_root, config, 'cases_root', 'OCT_ONH_CASES_ROOT', None),
         'case_list_path': resolve_priority_value(args.case_list, config, 'case_list_path', 'OCT_ONH_CASE_LIST_PATH', None),
         'stage1_root_template': resolve_priority_value(args.stage1_root_template, config, 'stage1_root_template', 'OCT_ONH_STAGE1_ROOT_TEMPLATE', None),
@@ -210,30 +293,23 @@ def _resolve_batch_args(args, stage_name: str) -> dict:
         'review_bundle_dir_template': resolve_priority_value(args.review_bundle_dir_template, config, 'review_bundle_dir_template', 'OCT_ONH_REVIEW_BUNDLE_DIR_TEMPLATE', None),
         'force': resolve_bool_priority(args.force, config, 'force', 'OCT_ONH_FORCE', False),
     }
-    if stage_name == 'stage1':
-        resolved['nnunet_results_root'] = resolve_priority_value(
-            args.nnunet_results_root,
-            config,
-            'nnunet_results_root',
-            'OCT_ONH_NNUNET_RESULTS_ROOT',
-            str(DEFAULT_NNUNET_RESULTS_ROOT),
-        )
-    return resolved
 
 
 def stage1_batch_main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='Run Stage1 in batch mode.')
+    parser = argparse.ArgumentParser(description='Run Stage1 in Excel-driven batch mode.')
     parser.add_argument('--config', default=None)
-    parser.add_argument('--cases-root', default=None)
-    parser.add_argument('--case-list', default=None)
+    parser.add_argument('--excel-file', action='append', default=None)
+    parser.add_argument('--excel-dir', default=None)
+    parser.add_argument('--group-root', default=None)
+    parser.add_argument('--group-directory-map', default=None)
+    parser.add_argument('--stage1-root', default=None)
     parser.add_argument('--stage1-root-template', default=None)
     parser.add_argument('--stage2-root-template', default=None)
-    parser.add_argument('--review-bundle-dir-template', default=None)
     parser.add_argument('--nnunet-results-root', default=None)
     parser.add_argument('--force', action='store_true', default=None)
     args = parser.parse_args(argv)
     try:
-        resolved = _resolve_batch_args(args, 'stage1')
+        resolved = _resolve_stage1_batch_args(args)
         result = run_stage1_batch(**resolved)
     except Exception as exc:
         print(f'ERROR: {exc}')
@@ -253,7 +329,7 @@ def stage2_batch_main(argv=None) -> int:
     parser.add_argument('--force', action='store_true', default=None)
     args = parser.parse_args(argv)
     try:
-        resolved = _resolve_batch_args(args, 'stage2')
+        resolved = _resolve_stage2_batch_args(args)
         result = run_stage2_batch(**resolved)
     except Exception as exc:
         print(f'ERROR: {exc}')

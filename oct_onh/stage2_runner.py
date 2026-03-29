@@ -4,7 +4,7 @@ from pathlib import Path
 
 from oct_onh import export_coordinates as workflow_shared
 from oct_onh.workflow_contract import (
-    DEFAULT_CONFIG_PATH,
+    STAGE2_CANONICAL_SCHEMA_VERSION,
     STAGE2_SCHEMA_VERSION,
     STAGE3_READY_SCHEMA_VERSION,
     build_failure_payload,
@@ -53,15 +53,6 @@ def _expected_review_paths(stage1_root: Path, slice_entry: dict, review_bundle_d
     return review_bundle_dir / image_name, review_bundle_dir / json_name
 
 
-def _detect_changed_fields(auto_left: list, auto_right: list, final_left: list, final_right: list) -> list[str]:
-    changed = []
-    if final_left != auto_left:
-        changed.append('left_endpoint')
-    if final_right != auto_right:
-        changed.append('right_endpoint')
-    return changed
-
-
 def _fallback_angle_deg(slice_entry: dict) -> float:
     return float((int(slice_entry['scan_index']) - 1) * 15.0)
 
@@ -73,6 +64,78 @@ def _manual_review_pending_reason(error_message: str | None) -> str | None:
     if 'reviewed json' in lowered or 'review_bundle' in lowered or 'expected_reviews' in lowered:
         return 'review_bundle_incomplete'
     return None
+
+
+def _normalize_stage1_bmo(slice_entry: dict) -> tuple[list, list]:
+    bmo = slice_entry['structural_payload'].get('bmo_endpoints')
+    if not bmo or bmo.get('left') is None or bmo.get('right') is None:
+        raise workflow_shared.CoordinateExportError(
+            f'Missing Stage1 BMO endpoints for slice {slice_entry["slice_stem"]}.'
+        )
+    return [int(value) for value in bmo['left']], [int(value) for value in bmo['right']]
+
+
+def _final_bmo_points(reviewed_points: dict, slice_entry: dict) -> tuple[list, list, list[str], str]:
+    auto_left, auto_right = _normalize_stage1_bmo(slice_entry)
+    compatibility_fallbacks = []
+    if 'bmo_left' not in reviewed_points or 'bmo_right' not in reviewed_points:
+        compatibility_fallbacks.append('missing_bmo_review_points')
+        return auto_left, auto_right, compatibility_fallbacks, 'compatibility_fallback'
+    final_left = reviewed_points['bmo_left']
+    final_right = reviewed_points['bmo_right']
+    if final_left != auto_left or final_right != auto_right:
+        return final_left, final_right, compatibility_fallbacks, 'manual_review'
+    return auto_left, auto_right, compatibility_fallbacks, slice_entry['structural_payload'].get('bmo_source', 'stage1_segmentation')
+
+
+def _detect_changed_fields(auto_points: dict, final_points: dict) -> list[str]:
+    changed = []
+    for label in ('left_endpoint', 'right_endpoint', 'bmo_left', 'bmo_right'):
+        if final_points[label] != auto_points[label]:
+            changed.append(label)
+    return changed
+
+
+def _source_flags(slice_entry: dict, *, endpoint_source: str, bmo_source: str, compatibility_fallbacks: list[str]) -> dict:
+    return {
+        'cutoff_source': endpoint_source,
+        'bmo_source': bmo_source,
+        'angle_source': slice_entry.get('ordering_source'),
+        'metadata_present': bool(slice_entry.get('metadata_present')),
+        'pixel_grid_consistent': True,
+        'compatibility_fallbacks': compatibility_fallbacks,
+    }
+
+
+def _canonical_slice_payload(case_id: str, slice_entry: dict, *, angle_deg: float, final_left: list, final_right: list, final_bmo_left: list, final_bmo_right: list, rnfl_effective_lower: list, review_status: str, source_flags: dict, changed_fields: list) -> dict:
+    return {
+        'slice_id': f'{case_id}__scan_{int(slice_entry["scan_index"]):02d}',
+        'slice_stem': slice_entry['slice_stem'],
+        'filename': slice_entry['filename'],
+        'scan_index': slice_entry['scan_index'],
+        'scan_id': slice_entry['scan_id'],
+        'angle_deg': angle_deg,
+        'image_shape': slice_entry['image_shape'],
+        'full_ilm_px': slice_entry['structural_payload']['ilm'],
+        'bmo_left_px': final_bmo_left,
+        'bmo_right_px': final_bmo_right,
+        'cutoff_left_px': final_left,
+        'cutoff_right_px': final_right,
+        'rnfl_effective_lower_px': rnfl_effective_lower,
+        'review_status': review_status,
+        'source_flags': source_flags,
+        'metadata_present': slice_entry['metadata_present'],
+        'ordering_source': slice_entry['ordering_source'],
+        'changed_fields': changed_fields,
+        'ilm': slice_entry['structural_payload']['ilm'],
+        'bmo_endpoints': {
+            'left': final_bmo_left,
+            'right': final_bmo_right,
+        },
+        'left_endpoint_final': final_left,
+        'right_endpoint_final': final_right,
+        'rnfl_research_segment': rnfl_effective_lower,
+    }
 
 
 def run_stage2(stage1_root=None, stage2_root=None, review_complete=False, review_bundle_dir=None, force: bool = False) -> dict:
@@ -129,22 +192,45 @@ def run_stage2(stage1_root=None, stage2_root=None, review_complete=False, review
             reviewed_points = read_review_points(expected_review_json_path)
             auto_left = [int(value) for value in slice_entry['endpoint_detection']['auto']['left']]
             auto_right = [int(value) for value in slice_entry['endpoint_detection']['auto']['right']]
+            auto_bmo_left, auto_bmo_right = _normalize_stage1_bmo(slice_entry)
+
             final_left = reviewed_points['left_endpoint']
             final_right = reviewed_points['right_endpoint']
-            endpoint_source = 'manual' if final_left != auto_left or final_right != auto_right else 'auto'
-            review_status = 'manually_adjusted' if endpoint_source == 'manual' else 'auto_accepted'
-            changed_fields = _detect_changed_fields(auto_left, auto_right, final_left, final_right)
-            rnfl_research_segment = workflow_shared._slice_rnfl_segment(
+            endpoint_source = 'manual_review' if final_left != auto_left or final_right != auto_right else 'stage1_auto'
+            final_bmo_left, final_bmo_right, compatibility_fallbacks, bmo_source = _final_bmo_points(reviewed_points, slice_entry)
+            angle_deg = float(slice_entry.get('angle_deg', _fallback_angle_deg(slice_entry)))
+            final_points = {
+                'left_endpoint': final_left,
+                'right_endpoint': final_right,
+                'bmo_left': final_bmo_left,
+                'bmo_right': final_bmo_right,
+            }
+            auto_points = {
+                'left_endpoint': auto_left,
+                'right_endpoint': auto_right,
+                'bmo_left': auto_bmo_left,
+                'bmo_right': auto_bmo_right,
+            }
+            changed_fields = _detect_changed_fields(auto_points, final_points)
+            review_status = 'manually_adjusted' if changed_fields else 'auto_accepted'
+            rnfl_effective_lower = workflow_shared._slice_rnfl_segment(
                 slice_entry['structural_payload']['rnfl_bottom'],
                 final_left,
                 final_right,
             )
-            angle_deg = float(slice_entry.get('angle_deg', _fallback_angle_deg(slice_entry)))
+            source_flags = _source_flags(
+                slice_entry,
+                endpoint_source=endpoint_source,
+                bmo_source=bmo_source,
+                compatibility_fallbacks=compatibility_fallbacks,
+            )
 
             final_slices.append({
                 'stem': slice_entry['slice_stem'],
                 'slice_stem': slice_entry['slice_stem'],
                 'filename': slice_entry['filename'],
+                'original_filename': slice_entry.get('original_filename', slice_entry['filename']),
+                'weicai_filename': slice_entry.get('weicai_filename'),
                 'case_key': slice_entry['case_key'],
                 'scan_index': slice_entry['scan_index'],
                 'scan_id': slice_entry['scan_id'],
@@ -165,9 +251,15 @@ def run_stage2(stage1_root=None, stage2_root=None, review_complete=False, review
                     'right': final_right,
                     'source': endpoint_source,
                 },
+                'bmo_final': {
+                    'left': final_bmo_left,
+                    'right': final_bmo_right,
+                    'source': bmo_source,
+                },
                 'review_status': review_status,
                 'changed_fields': changed_fields,
-                'rnfl_research_segment': rnfl_research_segment,
+                'rnfl_research_segment': rnfl_effective_lower,
+                'source_flags': source_flags,
             })
 
             export_scans.append({
@@ -179,7 +271,10 @@ def run_stage2(stage1_root=None, stage2_root=None, review_complete=False, review
                 'ilm': slice_entry['structural_payload']['ilm'],
                 'rnfl_top': slice_entry['structural_payload']['rnfl_top'],
                 'rnfl_bottom': slice_entry['structural_payload']['rnfl_bottom'],
-                'bmo_endpoints': slice_entry['structural_payload']['bmo_endpoints'],
+                'bmo_endpoints': {
+                    'left': final_bmo_left,
+                    'right': final_bmo_right,
+                },
                 'rnfl_research_endpoints_auto': {
                     'left': auto_left,
                     'right': auto_right,
@@ -190,37 +285,44 @@ def run_stage2(stage1_root=None, stage2_root=None, review_complete=False, review
                 },
                 'rnfl_research_endpoint_source': endpoint_source,
                 'rnfl_research_endpoint_confidence': slice_entry['endpoint_detection']['confidence'],
-                'rnfl_research_segment': rnfl_research_segment,
+                'rnfl_research_segment': rnfl_effective_lower,
             })
 
-            stage3_ready_slices.append({
-                'slice_stem': slice_entry['slice_stem'],
-                'filename': slice_entry['filename'],
-                'scan_index': slice_entry['scan_index'],
-                'scan_id': slice_entry['scan_id'],
-                'angle_deg': angle_deg,
-                'ilm': slice_entry['structural_payload']['ilm'],
-                'rnfl_top': slice_entry['structural_payload']['rnfl_top'],
-                'rnfl_bottom': slice_entry['structural_payload']['rnfl_bottom'],
-                'rnfl_research_segment': rnfl_research_segment,
-                'bmo_endpoints': slice_entry['structural_payload']['bmo_endpoints'],
-                'left_endpoint_final': final_left,
-                'right_endpoint_final': final_right,
-                'endpoint_source': endpoint_source,
-                'review_status': review_status,
-                'changed_fields': changed_fields,
-                'confidence': slice_entry['endpoint_detection']['confidence'],
-                'metadata_present': slice_entry['metadata_present'],
-                'ordering_source': slice_entry['ordering_source'],
-            })
+            stage3_ready_slices.append(
+                _canonical_slice_payload(
+                    stage1_results['case_id'],
+                    slice_entry,
+                    angle_deg=angle_deg,
+                    final_left=final_left,
+                    final_right=final_right,
+                    final_bmo_left=final_bmo_left,
+                    final_bmo_right=final_bmo_right,
+                    rnfl_effective_lower=rnfl_effective_lower,
+                    review_status=review_status,
+                    source_flags=source_flags,
+                    changed_fields=changed_fields,
+                )
+            )
 
         stage2_results = {
             'schema_version': STAGE2_SCHEMA_VERSION,
+            'stage2_schema_version': STAGE2_CANONICAL_SCHEMA_VERSION,
             'workflow_stage': 'stage2',
             'case_id': stage1_results['case_id'],
             'case_key': stage1_results['case_key'],
+            'patient_name': stage1_results.get('patient_name'),
+            'patient_id': stage1_results.get('patient_id'),
+            'laterality': stage1_results.get('laterality'),
+            'diagnosis': stage1_results.get('diagnosis'),
+            'stage': stage1_results.get('stage'),
             'source': stage1_results['source'],
             'slice_count': len(final_slices),
+            'n_slices': len(final_slices),
+            'image_width': stage1_results.get('image_width'),
+            'image_height': stage1_results.get('image_height'),
+            'x_center': stage1_results.get('x_center'),
+            'y_center': stage1_results.get('y_center'),
+            'pixel_grid_consistent': bool(stage1_results.get('pixel_grid_consistent', True)),
             'matched_stems': stage1_results['matched_stems'],
             'matched_filenames': stage1_results.get('matched_filenames', []),
             'metadata_available': stage1_results.get('metadata_available', False),
@@ -234,12 +336,36 @@ def run_stage2(stage1_root=None, stage2_root=None, review_complete=False, review
 
         stage3_ready = {
             'schema_version': STAGE3_READY_SCHEMA_VERSION,
-            'workflow_stage': 'stage3_ready',
+            'stage2_schema_version': STAGE2_CANONICAL_SCHEMA_VERSION,
+            'workflow_stage': 'stage2',
+            'artifact_kind': 'stage3_ready',
             'case_id': stage1_results['case_id'],
             'case_key': stage1_results['case_key'],
-            'case_name': stage1_results['case_id'],
+            'case_name': stage1_results.get('patient_name') or stage1_results['case_id'],
+            'patient_name': stage1_results.get('patient_name'),
+            'patient_id': stage1_results.get('patient_id'),
+            'laterality': stage1_results.get('laterality'),
+            'diagnosis': stage1_results.get('diagnosis'),
+            'stage': stage1_results.get('stage'),
+            'sex_code': stage1_results.get('sex_code'),
+            'age': stage1_results.get('age'),
+            'cct': stage1_results.get('cct'),
+            'signal_strength': stage1_results.get('signal_strength'),
+            'ad': stage1_results.get('ad'),
+            'axial_length': stage1_results.get('axial_length'),
+            'md': stage1_results.get('md'),
+            'psd': stage1_results.get('psd'),
+            'vfi': stage1_results.get('vfi'),
+            'source_excel': stage1_results.get('source_excel'),
+            'source_row_index': stage1_results.get('source_row_index'),
             'source': stage1_results['source'],
             'slice_count': len(stage3_ready_slices),
+            'n_slices': len(stage3_ready_slices),
+            'image_width': stage1_results.get('image_width'),
+            'image_height': stage1_results.get('image_height'),
+            'x_center': stage1_results.get('x_center'),
+            'y_center': stage1_results.get('y_center'),
+            'pixel_grid_consistent': bool(stage1_results.get('pixel_grid_consistent', True)),
             'matched_stems': stage1_results['matched_stems'],
             'matched_filenames': stage1_results.get('matched_filenames', []),
             'metadata_available': stage1_results.get('metadata_available', False),
@@ -249,8 +375,11 @@ def run_stage2(stage1_root=None, stage2_root=None, review_complete=False, review
             'stage1_results_path': relative_path(stage2_root_path, stage1_results_path),
             'stage2_results_path': relative_path(stage2_root_path, paths['stage2_results']),
             'low_confidence_present': any(
-                item['confidence']['flag'] == 'low'
+                item['source_flags'].get('cutoff_source') == 'manual_review' or item.get('review_status') == 'manually_adjusted'
                 for item in stage3_ready_slices
+            ) or any(
+                item.get('flag') == 'low'
+                for item in (slice_entry['endpoint_detection']['confidence'] for slice_entry in stage1_results.get('slices', []))
             ),
             'slices': stage3_ready_slices,
         }

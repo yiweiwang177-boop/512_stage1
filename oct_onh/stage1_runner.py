@@ -1,17 +1,16 @@
 import argparse
 import json
+import os
 import shutil
 from pathlib import Path
 
 import numpy as np
 
 from oct_onh import export_coordinates as workflow_shared
+from oct_onh.excel_manifest import ManifestCase, parse_group_directory_map
 from oct_onh.workflow_contract import (
     DEFAULT_CONFIG_PATH,
-    DEFAULT_NNUNET_RESULTS_ROOT,
     STAGE1_SCHEMA_VERSION,
-    STATUS_COMPLETED,
-    build_failure_payload,
     complete_status,
     fail_status,
     is_stage_complete,
@@ -20,10 +19,9 @@ from oct_onh.workflow_contract import (
     qc_image_path,
     read_status,
     relative_path,
-    resolve_bool_priority,
     resolve_input_root,
-    resolve_priority_value,
     resolve_stage1_root,
+    resolve_weights_root,
     review_image_path,
     review_json_path,
     stage1_layout,
@@ -33,6 +31,7 @@ from oct_onh.workflow_contract import (
     write_labelme_review_json,
     write_low_conf_summary,
     write_qc_selection,
+    build_failure_payload,
 )
 
 
@@ -51,6 +50,16 @@ def _required_stage1_artifacts(stage1_root: Path) -> list[Path]:
     ]
 
 
+def _normalize_manifest_case(manifest_case) -> ManifestCase | None:
+    if manifest_case is None:
+        return None
+    if isinstance(manifest_case, ManifestCase):
+        return manifest_case
+    if isinstance(manifest_case, dict):
+        return ManifestCase(**manifest_case)
+    raise TypeError(f'Unsupported manifest_case type: {type(manifest_case)!r}')
+
+
 def _stage1_angle_deg(slice_case) -> float:
     for key in ('angle_deg', 'angle', 'angle_degree'):
         value = slice_case.metadata.get(key)
@@ -59,15 +68,43 @@ def _stage1_angle_deg(slice_case) -> float:
     return float((slice_case.scan_index - 1) * 15.0)
 
 
+def _stage1_angle_source(slice_case) -> str:
+    for key in ('angle_deg', 'angle', 'angle_degree'):
+        if isinstance(slice_case.metadata.get(key), (int, float)):
+            return 'metadata'
+    return 'fixed_12'
+
+
+def _center_coordinates(image_shape: tuple[int, int]) -> tuple[float, float]:
+    image_height, image_width = image_shape
+    return float(image_width / 2), float(image_height / 2)
+
+
+def _review_points_from_structural(structural_result: dict) -> dict:
+    bmo_endpoints = structural_result.get('bmo_endpoints')
+    if not bmo_endpoints or bmo_endpoints.get('left') is None or bmo_endpoints.get('right') is None:
+        raise workflow_shared.CoordinateExportError(
+            f'Missing BMO endpoints for 4-point review on slice {structural_result["slice_stem"]}.'
+        )
+    return {
+        'left_endpoint': structural_result['left_endpoint_auto'],
+        'right_endpoint': structural_result['right_endpoint_auto'],
+        'bmo_left': bmo_endpoints['left'],
+        'bmo_right': bmo_endpoints['right'],
+    }
+
+
 def _build_stage1_slice_entry(structural_result: dict, preprocessing: dict, stage1_root: Path, slice_case) -> dict:
     slice_stem = structural_result['slice_stem']
     review_png = review_image_path(stage1_root, slice_stem)
     review_json = review_json_path(stage1_root, slice_stem)
-    metadata_source = 'metadata' if slice_case.metadata_present else 'fallback_fixed_12'
+    angle_source = _stage1_angle_source(slice_case)
     return {
         'stem': slice_stem,
         'slice_stem': slice_stem,
         'filename': slice_case.filename,
+        'original_filename': slice_case.original_filename,
+        'weicai_filename': slice_case.weicai_filename,
         'case_key': slice_case.case_key,
         'scan_index': int(slice_case.scan_index),
         'scan_id': structural_result['scan_id'],
@@ -75,7 +112,7 @@ def _build_stage1_slice_entry(structural_result: dict, preprocessing: dict, stag
         'image_shape': structural_result['image_shape'],
         'angle_deg': _stage1_angle_deg(slice_case),
         'metadata_present': slice_case.metadata_present,
-        'ordering_source': metadata_source,
+        'ordering_source': angle_source,
         'review_bundle': {
             'image_file': relative_path(stage1_root, review_png),
             'json_file': relative_path(stage1_root, review_json),
@@ -108,6 +145,10 @@ def _build_low_conf_summary(case, slice_entries: list[dict]) -> dict:
         'schema_version': STAGE1_SCHEMA_VERSION,
         'case_id': case.case_id,
         'case_key': case.case_key,
+        'patient_name': case.patient_name,
+        'laterality': case.laterality,
+        'diagnosis': case.diagnosis,
+        'stage': case.stage,
         'slice_count': len(slice_entries),
         'low_confidence_slices': [
             {
@@ -225,11 +266,22 @@ def _render_qc_outputs(case, slice_entries: list[dict], stage1_root: Path, low_c
     return qc_manifest
 
 
-def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, force: bool = False) -> dict:
-    input_root_path = resolve_input_root(input_root)
+def run_stage1(
+    input_root=None,
+    stage1_root=None,
+    nnunet_results_root=None,
+    force: bool = False,
+    manifest_case=None,
+    group_root=None,
+    group_directory_map=None,
+) -> dict:
     stage1_root_path = resolve_stage1_root(stage1_root)
     paths = stage1_layout(stage1_root_path)
-    case_id_hint = input_root_path.parent.name if input_root_path.name == 'input' else input_root_path.name
+    manifest_case = _normalize_manifest_case(manifest_case)
+    input_root_path = resolve_input_root(input_root) if input_root is not None else None
+    case_id_hint = manifest_case.case_id if manifest_case is not None else (
+        input_root_path.parent.name if input_root_path is not None and input_root_path.name == 'input' else (input_root_path.name if input_root_path is not None else stage1_root_path.name)
+    )
     running_status = None
 
     if not force and is_stage_complete(paths['status'], _required_stage1_artifacts(stage1_root_path)):
@@ -237,6 +289,7 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
         return {
             'workflow_stage': 'stage1',
             'case_id': status_payload.get('case_id', case_id_hint),
+            'case_key': status_payload.get('case_key'),
             'stage1_root': str(stage1_root_path),
             'stage1_results_path': str(paths['stage1_results']),
             'segmentation_stack_path': str(paths['segmentation_stack']),
@@ -250,10 +303,15 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
         }
 
     try:
-        case = workflow_shared._load_xu_lingxi_case(input_root_path)
+        case = workflow_shared._load_xu_lingxi_case(
+            input_root=input_root_path,
+            manifest_case=manifest_case,
+            group_root=group_root,
+            group_directory_map=group_directory_map,
+        )
         running_status = start_status(paths['status'], case.case_id, case.case_key, 'stage1')
         workflow_shared.verify_workflow_dependencies()
-        weights_root = Path(nnunet_results_root).expanduser().resolve() if nnunet_results_root else DEFAULT_NNUNET_RESULTS_ROOT
+        weights_root = resolve_weights_root(nnunet_results_root)
         weights_path = workflow_shared._resolve_workflow_weights_path(weights_root)
 
         image_stack, preprocessing = workflow_shared._prepare_inference_image_stack([slice_case.original_path for slice_case in case.slices])
@@ -275,8 +333,7 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
                 review_json,
                 review_png.name,
                 slice_case.image_shape,
-                structural_result['left_endpoint_auto'],
-                structural_result['right_endpoint_auto'],
+                _review_points_from_structural(structural_result),
             )
             slice_entries.append(
                 _build_stage1_slice_entry(
@@ -292,14 +349,39 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
         low_conf_summary = _build_low_conf_summary(case, slice_entries)
         low_conf_summary_path, low_conf_stems_path = write_low_conf_summary(stage1_root_path, low_conf_summary)
         qc_manifest = _render_qc_outputs(case, slice_entries, stage1_root_path, low_conf_summary)
+        image_height, image_width = case.image_shape
+        x_center, y_center = _center_coordinates(case.image_shape)
 
         stage1_results = {
             'schema_version': STAGE1_SCHEMA_VERSION,
             'workflow_stage': 'stage1',
             'case_id': case.case_id,
             'case_key': case.case_key,
+            'patient_name': case.patient_name,
+            'patient_id': case.patient_id,
+            'laterality': case.laterality,
+            'diagnosis': case.diagnosis,
+            'stage': case.stage,
+            'sex_code': manifest_case.sex_code if manifest_case is not None else None,
+            'age': manifest_case.age if manifest_case is not None else None,
+            'cct': manifest_case.cct if manifest_case is not None else None,
+            'signal_strength': manifest_case.signal_strength if manifest_case is not None else None,
+            'ad': manifest_case.ad if manifest_case is not None else None,
+            'axial_length': manifest_case.axial_length if manifest_case is not None else None,
+            'md': manifest_case.md if manifest_case is not None else None,
+            'psd': manifest_case.psd if manifest_case is not None else None,
+            'vfi': manifest_case.vfi if manifest_case is not None else None,
+            'source_excel': manifest_case.source_excel if manifest_case is not None else None,
+            'source_excel_basename': manifest_case.source_excel_basename if manifest_case is not None else None,
+            'source_row_index': manifest_case.source_row_index if manifest_case is not None else None,
             'source': 'nnunet_inference',
             'slice_count': len(slice_entries),
+            'n_slices': len(slice_entries),
+            'image_width': int(image_width),
+            'image_height': int(image_height),
+            'x_center': x_center,
+            'y_center': y_center,
+            'pixel_grid_consistent': case.pixel_grid_consistent,
             'matched_stems': case.ordered_stems,
             'matched_filenames': case.ordered_filenames,
             'metadata_available': case.metadata_available,
@@ -330,6 +412,10 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
             'workflow_stage': 'stage1',
             'case_id': case.case_id,
             'case_key': case.case_key,
+            'patient_name': case.patient_name,
+            'laterality': case.laterality,
+            'diagnosis': case.diagnosis,
+            'stage': case.stage,
             'stage1_root': str(stage1_root_path),
             'stage1_results_path': str(paths['stage1_results']),
             'segmentation_stack_path': str(paths['segmentation_stack']),
@@ -351,7 +437,9 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
             'skipped': False,
         }
     except Exception as exc:
-        case_key_hint = input_root_path.parent.name if input_root_path.name == 'input' else input_root_path.name
+        case_key_hint = manifest_case.patient_name if manifest_case is not None else (
+            input_root_path.parent.name if input_root_path is not None and input_root_path.name == 'input' else (input_root_path.name if input_root_path is not None else stage1_root_path.name)
+        )
         fail_status(paths['status'], running_status, case_id_hint, case_key_hint, 'stage1', str(exc))
         write_failure(
             paths['failure'],
@@ -361,9 +449,11 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
                 stage='stage1',
                 error=exc,
                 context={
-                    'input_root': str(input_root_path),
+                    'input_root': str(input_root_path) if input_root_path is not None else None,
+                    'group_root': str(group_root) if group_root is not None else None,
                     'stage1_root': str(stage1_root_path),
-                    'nnunet_results_root': str(nnunet_results_root) if nnunet_results_root is not None else str(DEFAULT_NNUNET_RESULTS_ROOT),
+                    'nnunet_results_root': str(resolve_weights_root(nnunet_results_root)),
+                    'manifest_case': manifest_case.asdict() if manifest_case is not None else None,
                 },
             ),
         )
@@ -372,39 +462,44 @@ def run_stage1(input_root=None, stage1_root=None, nnunet_results_root=None, forc
 
 def _resolve_cli_paths(args) -> dict:
     config = load_json_config(args.config)
-    input_root = resolve_priority_value(args.input_root, config, 'input_root', 'OCT_ONH_STAGE1_INPUT_ROOT', str(resolve_input_root()))
-    stage1_root = resolve_priority_value(args.stage1_root, config, 'stage1_root', 'OCT_ONH_STAGE1_ROOT', str(resolve_stage1_root()))
-    nnunet_results_root = resolve_priority_value(
-        args.nnunet_results_root,
-        config,
-        'nnunet_results_root',
-        'OCT_ONH_NNUNET_RESULTS_ROOT',
-        str(DEFAULT_NNUNET_RESULTS_ROOT),
+    group_directory_map = parse_group_directory_map(
+        args.group_directory_map if args.group_directory_map is not None else config.get('group_directory_map')
     )
-    force = resolve_bool_priority(args.force, config, 'force', 'OCT_ONH_FORCE', False)
     return {
-        'input_root': input_root,
-        'stage1_root': stage1_root,
-        'nnunet_results_root': nnunet_results_root,
-        'force': force,
+        'excel_files': args.excel_file or config.get('excel_files'),
+        'excel_dir': args.excel_dir if args.excel_dir is not None else config.get('excel_dir'),
+        'group_root': args.group_root if args.group_root is not None else config.get('group_root') or os.environ.get('OCT_DATA_ROOT'),
+        'group_directory_map': group_directory_map,
+        'stage1_root': args.stage1_root if args.stage1_root is not None else config.get('stage1_root') or str(resolve_stage1_root()),
+        'stage1_root_template': args.stage1_root_template if args.stage1_root_template is not None else config.get('stage1_root_template'),
+        'stage2_root_template': args.stage2_root_template if args.stage2_root_template is not None else config.get('stage2_root_template'),
+        'nnunet_results_root': args.nnunet_results_root if args.nnunet_results_root is not None else config.get('nnunet_results_root') or os.environ.get('OCT_WEIGHTS_ROOT') or str(resolve_weights_root()),
+        'force': bool(args.force if args.force is not None else config.get('force', False)),
     }
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='Run Stage1 workflow for ONH review bundle generation.')
+    parser = argparse.ArgumentParser(description='Run Stage1 workflow from Excel manifest rows.')
     parser.add_argument('--config', default=None)
-    parser.add_argument('--input-root', default=None)
+    parser.add_argument('--excel-file', action='append', default=None)
+    parser.add_argument('--excel-dir', default=None)
+    parser.add_argument('--group-root', default=None)
+    parser.add_argument('--group-directory-map', default=None)
     parser.add_argument('--stage1-root', default=None)
+    parser.add_argument('--stage1-root-template', default=None)
+    parser.add_argument('--stage2-root-template', default=None)
     parser.add_argument('--nnunet-results-root', default=None)
     parser.add_argument('--force', action='store_true', default=None)
     args = parser.parse_args(argv)
 
     try:
+        from oct_onh.batch_runner import run_stage1_batch
+
         resolved = _resolve_cli_paths(args)
-        result = run_stage1(**resolved)
+        result = run_stage1_batch(**resolved)
     except (workflow_shared.CoordinateExportError, workflow_shared.SegmentationSourceError, FileNotFoundError, ValueError) as exc:
         print(f'ERROR: {exc}')
         return 1
 
     print(json.dumps(result, indent=2))
-    return 0
+    return 1 if result['failure_count'] else 0

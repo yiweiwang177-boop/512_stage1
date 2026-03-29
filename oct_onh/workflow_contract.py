@@ -6,23 +6,35 @@ from pathlib import Path
 
 STAGE1_SCHEMA_VERSION = 2
 STAGE2_SCHEMA_VERSION = 2
+STAGE2_CANONICAL_SCHEMA_VERSION = 'v1'
 STATUS_SCHEMA_VERSION = 1
 BATCH_MANIFEST_SCHEMA_VERSION = 1
 STAGE3_READY_SCHEMA_VERSION = 1
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DATA_ROOT = REPO_ROOT / 'data'
+DEFAULT_OUTPUT_ROOT = REPO_ROOT / 'runs'
+DEFAULT_WEIGHTS_ROOT = REPO_ROOT / 'weights'
 DEFAULT_CASE_ROOT = REPO_ROOT / 'cases' / 'example_case'
-DEFAULT_INPUT_ROOT = DEFAULT_CASE_ROOT / 'input'
-DEFAULT_STAGE1_ROOT = DEFAULT_CASE_ROOT / 'artifacts' / 'stage1'
-DEFAULT_STAGE2_ROOT = DEFAULT_CASE_ROOT / 'artifacts' / 'stage2'
-DEFAULT_NNUNET_RESULTS_ROOT = REPO_ROOT / 'weights'
+DEFAULT_INPUT_ROOT = DEFAULT_DATA_ROOT
+DEFAULT_STAGE1_ROOT = DEFAULT_OUTPUT_ROOT / 'stage1'
+DEFAULT_STAGE2_ROOT = DEFAULT_OUTPUT_ROOT / 'stage2'
+DEFAULT_BATCH_STAGE1_ROOT = DEFAULT_OUTPUT_ROOT / 'stage1'
+DEFAULT_BATCH_STAGE2_ROOT = DEFAULT_OUTPUT_ROOT / 'stage2'
+DEFAULT_NNUNET_RESULTS_ROOT = DEFAULT_WEIGHTS_ROOT
 DEFAULT_CONFIG_PATH = REPO_ROOT / 'configs' / 'workflow.config.json'
+REVIEW_POINT_LABELS = ('left_endpoint', 'right_endpoint', 'bmo_left', 'bmo_right')
 
 STAGE1_REQUIRED_KEYS = {
     'schema_version',
     'workflow_stage',
     'case_id',
     'case_key',
+    'patient_name',
+    'patient_id',
+    'laterality',
+    'diagnosis',
+    'stage',
     'source',
     'slice_count',
     'matched_stems',
@@ -103,17 +115,27 @@ def resolve_bool_priority(cli_value, config: dict, config_key: str, env_name: st
 
 
 def resolve_input_root(input_root=None) -> Path:
-    root = Path(input_root) if input_root else DEFAULT_INPUT_ROOT
+    root = Path(input_root) if input_root else Path(os.environ.get('OCT_DATA_ROOT', str(DEFAULT_INPUT_ROOT)))
+    return root.expanduser().resolve()
+
+
+def resolve_output_root(output_root=None) -> Path:
+    root = Path(output_root) if output_root else Path(os.environ.get('OCT_OUTPUT_ROOT', str(DEFAULT_OUTPUT_ROOT)))
+    return root.expanduser().resolve()
+
+
+def resolve_weights_root(weights_root=None) -> Path:
+    root = Path(weights_root) if weights_root else Path(os.environ.get('OCT_WEIGHTS_ROOT', str(DEFAULT_NNUNET_RESULTS_ROOT)))
     return root.expanduser().resolve()
 
 
 def resolve_stage1_root(stage1_root=None) -> Path:
-    root = Path(stage1_root) if stage1_root else DEFAULT_STAGE1_ROOT
+    root = Path(stage1_root) if stage1_root else resolve_output_root() / 'stage1'
     return root.expanduser().resolve()
 
 
 def resolve_stage2_root(stage2_root=None) -> Path:
-    root = Path(stage2_root) if stage2_root else DEFAULT_STAGE2_ROOT
+    root = Path(stage2_root) if stage2_root else resolve_output_root() / 'stage2'
     return root.expanduser().resolve()
 
 
@@ -172,32 +194,26 @@ def qc_image_path(stage1_root: Path, slice_stem: str, qc_kind: str) -> Path:
     return stage1_layout(stage1_root)['qc_dir'] / f'{qc_kind}_{slice_stem}.workflow_qc.png'
 
 
-def _build_labelme_shapes(left_point: list, right_point: list) -> list:
-    return [
-        {
-            'label': 'left_endpoint',
-            'points': [[float(left_point[0]), float(left_point[1])]],
+def _build_labelme_shapes(review_points: dict) -> list:
+    shapes = []
+    for label in REVIEW_POINT_LABELS:
+        point = review_points[label]
+        shapes.append({
+            'label': label,
+            'points': [[float(point[0]), float(point[1])]],
             'group_id': None,
             'description': '',
             'shape_type': 'point',
             'flags': {},
-        },
-        {
-            'label': 'right_endpoint',
-            'points': [[float(right_point[0]), float(right_point[1])]],
-            'group_id': None,
-            'description': '',
-            'shape_type': 'point',
-            'flags': {},
-        },
-    ]
+        })
+    return shapes
 
 
-def write_labelme_review_json(path: Path, image_path: str, image_shape: tuple, left_point: list, right_point: list) -> None:
+def write_labelme_review_json(path: Path, image_path: str, image_shape: tuple, review_points: dict) -> None:
     payload = {
         'version': '5.5.0',
         'flags': {},
-        'shapes': _build_labelme_shapes(left_point, right_point),
+        'shapes': _build_labelme_shapes(review_points),
         'imagePath': image_path,
         'imageData': None,
         'imageHeight': int(image_shape[0]),
@@ -212,7 +228,7 @@ def read_review_points(review_json_path: Path) -> dict:
     for shape in payload.get('shapes', []):
         label = shape.get('label')
         points = shape.get('points') or []
-        if label not in ('left_endpoint', 'right_endpoint') or len(points) != 1:
+        if label not in REVIEW_POINT_LABELS or len(points) != 1:
             continue
         x_value, y_value = points[0]
         points_by_label[label] = [int(round(x_value)), int(round(y_value))]

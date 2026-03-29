@@ -1,8 +1,19 @@
 {
-  "cases_root": "cases",
+  "excel_files": [],
+  "excel_dir": "",
+  "group_root": "data",
+  "group_directory_map": {
+    "PACG_early": "data/PACG_early",
+    "PACG_middle": "data/PACG_middle",
+    "PACG_late": "data/PACG_late",
+    "POAG_early": "data/POAG_early",
+    "POAG_middle": "data/POAG_middle",
+    "POAG_late": "data/POAG_late",
+    "normal_control": "data/normal_control"
+  },
   "nnunet_results_root": "weights",
-  "force": false,
-  "stage1_root_template": "",
-  "stage2_root_template": "",
-  "review_bundle_dir_template": ""
+  "stage1_root_template": "runs/stage1/{case_id}",
+  "stage2_root_template": "runs/stage2/{case_id}",
+  "review_bundle_dir_template": "runs/stage1/{case_id}/review_bundle",
+  "force": false
 }

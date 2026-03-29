@@ -1,25 +1,30 @@
 # Example Case Skeleton
 
-This case is a placeholder skeleton for the refactored Stage1/Stage2 workflow.
+这个目录只是占位骨架，不再代表当前主链的默认启动方式。
 
-You still need to manually add:
+当前主链建议：
 
-- `input/originals/*.png`: raw original B-scan images used for Stage1 inference
-- `input/weicai/*.png`: review bundle images copied into Labelme review package
-- `input/metadata/*.json`: optional per-scan metadata files with BMO candidate information
-- `../../weights/model/nnUNet_plans/...`: nnUNet model checkpoints and plans
+- Excel 驱动 Stage1
+- `OCT_DATA_ROOT` 指向真实数据根目录
+- `OCT_WEIGHTS_ROOT` 指向权重根目录
+- `OCT_OUTPUT_ROOT` 指向输出根目录
 
-Pairing and ordering rules:
+当前输入约定：
 
-- `originals/` and `weicai/` must match by exact full filename
-- every slice filename must end with `_OCT图_<number>.png`
-- valid slice numbers are exactly `1..12`
+- `originals/*.jpg` 或 `originals/*.jpeg`
+- `weicai/*.png`
+- `metadata/*.json` 可选
 
-Expected workflow:
+当前主要脚本：
 
-1. Put real inputs into `input/`
-2. Run `python run_stage1.py --input-root cases/example_case/input --stage1-root cases/example_case/artifacts/stage1 --nnunet-results-root weights`
-3. Edit `cases/example_case/artifacts/stage1/review_bundle/*.json` in Labelme
-4. Run `python run_stage2.py --stage1-root cases/example_case/artifacts/stage1 --stage2-root cases/example_case/artifacts/stage2 --review-complete`
-5. For many cases, use `python run_stage1_batch.py --cases-root cases --nnunet-results-root weights`
-6. Then use `python run_stage2_batch.py --cases-root cases`
+- `scripts/bootstrap_cloud.sh`
+- `scripts/run_stage1_cloud.sh`
+- `scripts/run_stage2_cloud.sh`
+
+推荐最小流程：
+
+1. 设置 `OCT_DATA_ROOT`、`OCT_WEIGHTS_ROOT`、`OCT_OUTPUT_ROOT`
+2. 运行 `scripts/bootstrap_cloud.sh`
+3. 运行 `scripts/run_stage1_cloud.sh --excel-file <your.xlsx>`
+4. 在 `${OCT_OUTPUT_ROOT}/stage1/<case_id>/review_bundle/` 里完成 Labelme 复核
+5. 运行 `scripts/run_stage2_cloud.sh --case-root ${OCT_OUTPUT_ROOT}/stage1/<case_id>`

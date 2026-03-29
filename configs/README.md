@@ -1,26 +1,49 @@
 # Workflow Config Notes
 
-`run_stage1.py`, `run_stage2.py`, `run_stage1_batch.py`, and `run_stage2_batch.py`
-work without a required config file today.
+主链入口：
 
-Resolution priority is:
+- `run_stage1.py`
+- `run_stage2.py`
+- `run_stage1_batch.py`
+- `run_stage2_batch.py`
 
-1. explicit CLI args
-2. JSON config file via `--config`
-3. environment variables
-4. code defaults
+路径解析优先级：
 
-Expected manual inputs for real runs:
+1. CLI 参数
+2. `--config` JSON
+3. 环境变量
+4. repo 内安全默认值
 
-- Stage1 input root with `originals/` and `weicai/`
-- Optional `metadata/`
-- nnUNet weights under `weights/model/nnUNet_plans/`
-- Optional future per-environment notes or wrapper scripts
+推荐云端环境变量：
 
-Naming/pairing rules:
+- `OCT_DATA_ROOT`
+- `OCT_WEIGHTS_ROOT`
+- `OCT_OUTPUT_ROOT`
 
-- `originals/` and `weicai/` must match by exact full filename
-- `scan_index` is derived only from trailing `_OCT图_<number>`
-- each case must contain exactly 12 slices with scan indices `1..12`
+推荐目录约定：
 
-This directory is reserved for cloud/local config templates.
+- 输入数据根目录：`OCT_DATA_ROOT`
+- 权重根目录：`OCT_WEIGHTS_ROOT`
+- 输出根目录：`OCT_OUTPUT_ROOT`
+
+Stage1 当前主链是 Excel 驱动：
+
+- Excel 通过 `--excel-file` 或 `--excel-dir`
+- 图像通过 `--group-root` 或 `OCT_DATA_ROOT`
+- `group_directory_map` 推荐显式提供真实数据目录映射
+
+当前输入约定：
+
+- `originals/` 仅接受 `.jpg/.jpeg`
+- `weicai/` 仅接受 `.png`
+- `metadata/` 可选
+- 同一目标眼必须恰好 12 张
+- `scan_index` 仅来自尾部 `_OCT图_<number>`
+
+当前输出约定：
+
+- `${OCT_OUTPUT_ROOT}/stage1/{case_id}`，默认回落到 `runs/stage1/{case_id}`
+- `${OCT_OUTPUT_ROOT}/stage2/{case_id}`，默认回落到 `runs/stage2/{case_id}`
+- batch manifest 默认写到 `${OCT_OUTPUT_ROOT}`，默认回落到 `runs/`
+
+本目录中的 `workflow.config.example.json` 展示的是云端/本地都可用的最小配置模板。

@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
+from oct_onh.excel_manifest import ManifestCase
 from oct_onh.loading_utils import load_gzip_binary
 from oct_onh.octbscan import OCTBScan
 from oct_onh.opticdisc import (
@@ -33,8 +34,9 @@ HEIDELBERG_ENFACE_RESOLUTION_MM = 0.0057
 DEFAULT_SAMPLE_ID = 'heidelberg_example'
 LFS_POINTER_PREFIX = b'version https://git-lfs.github.com/spec/v1'
 XU_LINGXI_EXPECTED_SLICE_COUNT = 12
-XU_LINGXI_INPUT_ROOT = Path(r'D:\oct_shared\data\validation_sets\xu_lingxi')
-XU_LINGXI_NNUNET_RESULTS_ROOT = Path(r'D:\nnUNet_data\nnUNet_results')
+REPO_ROOT = Path(__file__).resolve().parent.parent
+XU_LINGXI_INPUT_ROOT = Path(os.environ.get('OCT_DATA_ROOT', str(REPO_ROOT / 'data')))
+XU_LINGXI_NNUNET_RESULTS_ROOT = Path(os.environ.get('OCT_WEIGHTS_ROOT', str(REPO_ROOT / 'weights')))
 XU_LINGXI_NNUNET_MODEL_SUBPATH = Path('model') / 'nnUNet_plans'
 
 
@@ -65,6 +67,8 @@ class ScanExtractionResult:
 class XuLingxiSlice:
     stem: str
     filename: str
+    original_filename: str
+    weicai_filename: str
     slice_stem: str
     scan_index: int
     case_key: str
@@ -80,6 +84,14 @@ class XuLingxiSlice:
 class XuLingxiCase:
     case_id: str
     case_key: str
+    patient_name: str
+    patient_id: str
+    laterality: str
+    diagnosis: str | None
+    stage: str | None
+    source_excel: str | None
+    source_excel_basename: str | None
+    source_row_index: int | None
     input_root: Path
     originals_dir: Path
     weicai_dir: Path
@@ -91,6 +103,7 @@ class XuLingxiCase:
     ordered_stems: list
     ordered_filenames: list
     identity_hints: dict
+    pixel_grid_consistent: bool
 
     @property
     def stems(self) -> list:
@@ -701,6 +714,19 @@ def _collect_filenames(path: Path, pattern: str) -> dict:
     return {item.name: item for item in sorted(path.glob(pattern))}
 
 
+def _collect_files_by_stem(path: Path, suffixes: tuple[str, ...]) -> dict:
+    files_by_stem = {}
+    for item in sorted(path.iterdir()):
+        if not item.is_file():
+            continue
+        if item.suffix.lower() not in suffixes:
+            continue
+        if item.stem in files_by_stem:
+            raise CoordinateExportError(f'Duplicate workflow basename "{item.stem}" found in {path}')
+        files_by_stem[item.stem] = item
+    return files_by_stem
+
+
 def _format_stem_set(values: set) -> list:
     return sorted(str(value) for value in values)
 
@@ -735,11 +761,11 @@ def _slice_case_key_from_filename(path: Path) -> str:
     return case_key
 
 
-def _ordered_workflow_filenames(paths_by_name: dict) -> list[str]:
+def _ordered_workflow_stems(paths_by_stem: dict) -> list[str]:
     ordering = []
-    for filename, path in paths_by_name.items():
+    for stem, path in paths_by_stem.items():
         scan_index = _slice_scan_index_from_filename(path)
-        ordering.append((scan_index, filename))
+        ordering.append((scan_index, stem))
     ordering.sort(key=lambda item: item[0])
     ordered_scan_indices = [scan_index for scan_index, _ in ordering]
     expected_indices = list(range(1, XU_LINGXI_EXPECTED_SLICE_COUNT + 1))
@@ -747,7 +773,74 @@ def _ordered_workflow_filenames(paths_by_name: dict) -> list[str]:
         raise CoordinateExportError(
             f'Expected scan_index values {expected_indices}, found {ordered_scan_indices}.'
         )
-    return [filename for _, filename in ordering]
+    return [stem for _, stem in ordering]
+
+
+def _parse_filename_laterality(path: Path) -> str:
+    matches = set()
+    stem = path.stem
+    if '右眼' in stem:
+        matches.add('R')
+    if '左眼' in stem:
+        matches.add('L')
+    if re.search(r'(^|[_\-\s])OD(?=$|[_\-\s])', stem, re.IGNORECASE):
+        matches.add('R')
+    if re.search(r'(^|[_\-\s])OS(?=$|[_\-\s])', stem, re.IGNORECASE):
+        matches.add('L')
+    if len(matches) != 1:
+        raise CoordinateExportError(
+            f'Unable to parse a unique eye-side token from filename: {path.name}. '
+            f'Expected exactly one of 右眼/左眼/OD/OS.'
+        )
+    return next(iter(matches))
+
+
+def _filter_files_by_laterality(paths_by_stem: dict, laterality: str, collection_name: str) -> dict:
+    filtered = {}
+    for stem, path in paths_by_stem.items():
+        parsed = _parse_filename_laterality(path)
+        if parsed != laterality:
+            continue
+        filtered[stem] = path
+    if not filtered:
+        raise CoordinateExportError(f'No {collection_name} files matched target laterality {laterality}.')
+    return filtered
+
+
+def _resolve_group_directory(group_root: Path, manifest_case: ManifestCase, group_directory_map: dict | None) -> Path:
+    if group_directory_map and manifest_case.group_key in group_directory_map:
+        candidate = Path(group_directory_map[manifest_case.group_key]).expanduser()
+        group_dir = candidate if candidate.is_absolute() else (group_root / candidate)
+    else:
+        group_dir = group_root / manifest_case.group_key
+    group_dir = group_dir.resolve()
+    if not group_dir.exists():
+        raise CoordinateExportError(
+            f'Group directory does not exist for {manifest_case.group_key}: {group_dir}'
+        )
+    return group_dir
+
+
+def _resolve_manifest_patient_dir(manifest_case: ManifestCase, group_root: Path, group_directory_map: dict | None) -> Path:
+    group_dir = _resolve_group_directory(group_root, manifest_case, group_directory_map)
+    patient_dir = (group_dir / manifest_case.patient_name).resolve()
+    if not patient_dir.exists() or not patient_dir.is_dir():
+        raise CoordinateExportError(
+            f'No exact patient directory match for "{manifest_case.patient_name}" in {group_dir}'
+        )
+    return patient_dir
+
+
+def _identity_hints_from_case(metadata_values: list[dict], case: ManifestCase | None, laterality: str | None) -> dict:
+    hints = _extract_identity_hints(metadata_values)
+    if case is not None:
+        hints['name'] = case.patient_name
+        if case.sex_code is not None:
+            hints['sex'] = case.sex_code
+        hints['eye_side'] = case.laterality
+    elif laterality is not None:
+        hints.setdefault('eye_side', laterality)
+    return hints
 
 
 def _extract_identity_hints(metadata_values: list[dict]) -> dict:
@@ -769,7 +862,162 @@ def _extract_identity_hints(metadata_values: list[dict]) -> dict:
     return hints
 
 
-def _load_xu_lingxi_case(input_root=None) -> XuLingxiCase:
+def _build_xu_lingxi_case(
+    *,
+    case_id: str,
+    patient_name: str,
+    patient_id: str,
+    laterality: str,
+    diagnosis: str | None,
+    stage: str | None,
+    source_excel: str | None,
+    source_excel_basename: str | None,
+    source_row_index: int | None,
+    workflow_input_root: Path,
+    originals_dir: Path,
+    weicai_dir: Path,
+    metadata_dir: Path | None,
+    original_paths: dict,
+    weicai_paths: dict,
+    metadata_paths: dict,
+    identity_hints_source_case: ManifestCase | None,
+) -> XuLingxiCase:
+    original_stems = set(original_paths)
+    weicai_stems = set(weicai_paths)
+    if original_stems != weicai_stems:
+        _raise_stem_set_mismatch('originals', original_stems, 'weicai', weicai_stems)
+    if len(original_stems) != XU_LINGXI_EXPECTED_SLICE_COUNT:
+        raise CoordinateExportError(
+            f'Expected exactly {XU_LINGXI_EXPECTED_SLICE_COUNT} matched slices, found {len(original_stems)}.'
+        )
+
+    ordered_stems = _ordered_workflow_stems(original_paths)
+    slices = []
+    image_shape = None
+    case_keys = set()
+    metadata_values = []
+    ordered_filenames = []
+    for stem in ordered_stems:
+        original_path = original_paths[stem]
+        weicai_path = weicai_paths[stem]
+        scan_index = _slice_scan_index_from_filename(original_path)
+        case_key = _slice_case_key_from_filename(original_path)
+        case_keys.add(case_key)
+        ordered_filenames.append(original_path.name)
+
+        metadata_path = metadata_paths.get(stem)
+        metadata = {}
+        metadata_present = metadata_path is not None and metadata_path.exists()
+        if metadata_present:
+            with metadata_path.open('r', encoding='utf-8') as handle:
+                metadata = json.load(handle)
+            metadata_values.append(metadata)
+
+        original_shape = _read_png_shape(original_path)
+        weicai_shape = _read_png_shape(weicai_path)
+        if original_shape != weicai_shape:
+            raise CoordinateExportError(
+                f'Original and weicai image shapes do not match for {stem}: {original_shape} vs {weicai_shape}'
+            )
+        if image_shape is None:
+            image_shape = original_shape
+        elif original_shape != image_shape:
+            raise CoordinateExportError(
+                f'Inconsistent original image shapes detected: {image_shape} vs {original_shape} for {original_path}'
+            )
+
+        slices.append(
+            XuLingxiSlice(
+                stem=stem,
+                filename=original_path.name,
+                original_filename=original_path.name,
+                weicai_filename=weicai_path.name,
+                slice_stem=stem,
+                scan_index=scan_index,
+                case_key=case_key,
+                original_path=original_path,
+                weicai_path=weicai_path,
+                metadata_path=metadata_path,
+                metadata=metadata,
+                metadata_present=metadata_present,
+                image_shape=original_shape,
+            )
+        )
+
+    if len(case_keys) != 1:
+        raise CoordinateExportError(f'Expected a single case_key across 12 slices, found {sorted(case_keys)}.')
+    resolved_case_key = next(iter(case_keys))
+    return XuLingxiCase(
+        case_id=case_id,
+        case_key=resolved_case_key,
+        patient_name=patient_name,
+        patient_id=patient_id,
+        laterality=laterality,
+        diagnosis=diagnosis,
+        stage=stage,
+        source_excel=source_excel,
+        source_excel_basename=source_excel_basename,
+        source_row_index=source_row_index,
+        input_root=workflow_input_root,
+        originals_dir=originals_dir,
+        weicai_dir=weicai_dir,
+        metadata_dir=metadata_dir if metadata_dir is not None and metadata_dir.exists() else None,
+        slices=slices,
+        image_shape=image_shape,
+        metadata_available=metadata_dir is not None and metadata_dir.exists() and any(slice_case.metadata_present for slice_case in slices),
+        ordering_mode='filename_trailing_oct_index',
+        ordered_stems=ordered_stems,
+        ordered_filenames=ordered_filenames,
+        identity_hints=_identity_hints_from_case(metadata_values, identity_hints_source_case, laterality),
+        pixel_grid_consistent=True,
+    )
+
+
+def _load_xu_lingxi_case(input_root=None, manifest_case: ManifestCase | None = None, group_root=None, group_directory_map=None) -> XuLingxiCase:
+    if manifest_case is not None:
+        if group_root is None:
+            raise CoordinateExportError('Manifest-driven Stage1 requires a group_root.')
+        group_root_path = Path(group_root).expanduser().resolve()
+        if not group_root_path.exists():
+            raise CoordinateExportError(f'Group root does not exist: {group_root_path}')
+        patient_dir = _resolve_manifest_patient_dir(manifest_case, group_root_path, group_directory_map)
+        originals_dir = patient_dir / 'originals'
+        weicai_dir = patient_dir / 'weicai'
+        metadata_dir = patient_dir / 'metadata'
+        for required_dir in (originals_dir, weicai_dir):
+            if not required_dir.exists():
+                raise CoordinateExportError(f'Missing required workflow directory: {required_dir}')
+        original_paths = _filter_files_by_laterality(
+            _collect_files_by_stem(originals_dir, ('.jpg', '.jpeg')),
+            manifest_case.laterality,
+            'originals',
+        )
+        weicai_paths = _filter_files_by_laterality(
+            _collect_files_by_stem(weicai_dir, ('.png',)),
+            manifest_case.laterality,
+            'weicai',
+        )
+        metadata_paths = _collect_stems(metadata_dir, '*.json') if metadata_dir.exists() else {}
+        return _build_xu_lingxi_case(
+            case_id=manifest_case.case_id,
+            patient_name=manifest_case.patient_name,
+            patient_id=manifest_case.patient_id,
+            laterality=manifest_case.laterality,
+            diagnosis=manifest_case.diagnosis,
+            stage=manifest_case.stage,
+            source_excel=manifest_case.source_excel,
+            source_excel_basename=manifest_case.source_excel_basename,
+            source_row_index=manifest_case.source_row_index,
+            workflow_input_root=patient_dir,
+            originals_dir=originals_dir,
+            weicai_dir=weicai_dir,
+            metadata_dir=metadata_dir,
+            original_paths=original_paths,
+            weicai_paths=weicai_paths,
+            metadata_paths=metadata_paths,
+            identity_hints_source_case=manifest_case,
+        )
+
     resolved_root = _resolve_workflow_input_root(input_root)
     if (resolved_root / 'originals').exists() and (resolved_root / 'weicai').exists():
         workflow_input_root = resolved_root
@@ -787,79 +1035,32 @@ def _load_xu_lingxi_case(input_root=None) -> XuLingxiCase:
         if not required_dir.exists():
             raise CoordinateExportError(f'Missing required workflow directory: {required_dir}')
 
-    original_paths = _collect_filenames(originals_dir, '*.png')
-    weicai_paths = _collect_filenames(weicai_dir, '*.png')
-    metadata_available = metadata_dir.exists()
-    metadata_paths = _collect_stems(metadata_dir, '*.json') if metadata_available else {}
-    original_filenames = set(original_paths)
-    weicai_filenames = set(weicai_paths)
-    if original_filenames != weicai_filenames:
-        _raise_stem_set_mismatch('originals', original_filenames, 'weicai', weicai_filenames)
-    if len(original_filenames) != XU_LINGXI_EXPECTED_SLICE_COUNT:
-        raise CoordinateExportError(
-            f'Expected exactly {XU_LINGXI_EXPECTED_SLICE_COUNT} matched slices, found {len(original_filenames)}.'
-        )
-
-    ordered_filenames = _ordered_workflow_filenames(original_paths)
-    slices = []
-    image_shape = None
-    case_keys = set()
-    metadata_values = []
-    ordered_stems = []
-    for filename in ordered_filenames:
-        original_path = original_paths[filename]
-        weicai_path = weicai_paths[filename]
-        scan_index = _slice_scan_index_from_filename(original_path)
-        case_key = _slice_case_key_from_filename(original_path)
-        slice_stem = original_path.stem
-        ordered_stems.append(slice_stem)
-        case_keys.add(case_key)
-        metadata_path = metadata_paths.get(slice_stem)
-        metadata = {}
-        metadata_present = metadata_path is not None and metadata_path.exists()
-        if metadata_present:
-            with metadata_path.open('r', encoding='utf-8') as handle:
-                metadata = json.load(handle)
-            metadata_values.append(metadata)
-        slice_image_shape = _read_png_shape(original_path)
-        if image_shape is None:
-            image_shape = slice_image_shape
-        elif slice_image_shape != image_shape:
-            raise CoordinateExportError(
-                f'Inconsistent original image shapes detected: {image_shape} vs {slice_image_shape} for {original_path}'
-            )
-        slices.append(
-            XuLingxiSlice(
-                stem=slice_stem,
-                filename=filename,
-                slice_stem=slice_stem,
-                scan_index=scan_index,
-                case_key=case_key,
-                original_path=original_path,
-                weicai_path=weicai_path,
-                metadata_path=metadata_path,
-                metadata=metadata,
-                metadata_present=metadata_present,
-                image_shape=slice_image_shape,
-            )
-        )
-    if len(case_keys) != 1:
-        raise CoordinateExportError(f'Expected a single case_key across 12 slices, found {sorted(case_keys)}.')
-    resolved_case_key = next(iter(case_keys))
-    return XuLingxiCase(
+    original_paths = _collect_files_by_stem(originals_dir, ('.jpg', '.jpeg'))
+    weicai_paths = _collect_files_by_stem(weicai_dir, ('.png',))
+    metadata_paths = _collect_stems(metadata_dir, '*.json') if metadata_dir.exists() else {}
+    laterality_values = {_parse_filename_laterality(path) for path in original_paths.values()}
+    if len(laterality_values) != 1:
+        raise CoordinateExportError(f'Expected a single laterality across direct input mode, found {sorted(laterality_values)}.')
+    laterality = next(iter(laterality_values))
+    patient_name = case_root.name
+    return _build_xu_lingxi_case(
         case_id=case_root.name,
-        case_key=resolved_case_key,
-        input_root=workflow_input_root,
+        patient_name=patient_name,
+        patient_id=patient_name,
+        laterality=laterality,
+        diagnosis=None,
+        stage=None,
+        source_excel=None,
+        source_excel_basename=None,
+        source_row_index=None,
+        workflow_input_root=workflow_input_root,
         originals_dir=originals_dir,
         weicai_dir=weicai_dir,
-        metadata_dir=metadata_dir if metadata_available else None,
-        slices=slices,
-        image_shape=image_shape,
-        metadata_available=metadata_available and any(slice_case.metadata_present for slice_case in slices),
-        ordering_mode='filename_trailing_oct_index',
-        ordered_stems=ordered_stems,
-        ordered_filenames=ordered_filenames,
-        identity_hints=_extract_identity_hints(metadata_values),
+        metadata_dir=metadata_dir,
+        original_paths=original_paths,
+        weicai_paths=weicai_paths,
+        metadata_paths=metadata_paths,
+        identity_hints_source_case=None,
     )
 
 
