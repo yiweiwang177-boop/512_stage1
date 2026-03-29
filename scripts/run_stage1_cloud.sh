@@ -9,11 +9,17 @@ PYTHON_BIN="${PYTHON_BIN:-${VENV_DIR}/bin/python}"
 export OCT_DATA_ROOT="${OCT_DATA_ROOT:-${REPO_ROOT}/data}"
 export OCT_WEIGHTS_ROOT="${OCT_WEIGHTS_ROOT:-${REPO_ROOT}/weights}"
 export OCT_OUTPUT_ROOT="${OCT_OUTPUT_ROOT:-${REPO_ROOT}/runs}"
+NNUNET_RESULTS_ROOT="${OCT_WEIGHTS_ROOT}"
+NNUNET_RUNTIME_ROOT="${OCT_OUTPUT_ROOT}/.runtime"
+NNUNET_RAW_ROOT="${NNUNET_RUNTIME_ROOT}/nnunet_raw"
+NNUNET_PREPROCESSED_ROOT="${NNUNET_RUNTIME_ROOT}/nnunet_preprocessed"
+export nnUNet_results="${NNUNET_RESULTS_ROOT}"
+export nnUNet_raw="${NNUNET_RAW_ROOT}"
+export nnUNet_preprocessed="${NNUNET_PREPROCESSED_ROOT}"
 
 EXCEL_FILE_ARGS=()
 EXCEL_DIR=""
 OUTPUT_ROOT="${OCT_OUTPUT_ROOT}"
-GROUP_DIRECTORY_MAP="${OCT_GROUP_DIRECTORY_MAP:-}"
 CONFIG_PATH=""
 FORCE=0
 
@@ -32,11 +38,6 @@ while [[ $# -gt 0 ]]; do
     --output-root)
       [[ $# -ge 2 ]] || { echo "ERROR: --output-root requires a value" >&2; exit 1; }
       OUTPUT_ROOT="$2"
-      shift 2
-      ;;
-    --group-directory-map)
-      [[ $# -ge 2 ]] || { echo "ERROR: --group-directory-map requires a value" >&2; exit 1; }
-      GROUP_DIRECTORY_MAP="$2"
       shift 2
       ;;
     --config)
@@ -75,7 +76,7 @@ if [[ ! -d "${OCT_WEIGHTS_ROOT}" ]]; then
   exit 1
 fi
 
-mkdir -p "${OUTPUT_ROOT}"
+mkdir -p "${OUTPUT_ROOT}" "${NNUNET_RAW_ROOT}" "${NNUNET_PREPROCESSED_ROOT}"
 
 CMD=(
   "${PYTHON_BIN}" "${REPO_ROOT}/run_stage1.py"
@@ -87,10 +88,6 @@ CMD=(
 
 if [[ -n "${CONFIG_PATH}" ]]; then
   CMD+=("--config" "${CONFIG_PATH}")
-fi
-
-if [[ -n "${GROUP_DIRECTORY_MAP}" ]]; then
-  CMD+=("--group-directory-map" "${GROUP_DIRECTORY_MAP}")
 fi
 
 if [[ -n "${EXCEL_DIR}" ]]; then
@@ -108,5 +105,9 @@ fi
 echo "repo root: ${REPO_ROOT}"
 echo "data root: ${OCT_DATA_ROOT}"
 echo "weights root: ${OCT_WEIGHTS_ROOT}"
+echo "nnUNet results root: ${NNUNET_RESULTS_ROOT}"
 echo "output root: ${OUTPUT_ROOT}"
+echo "nnUNet_raw: ${nnUNet_raw}"
+echo "nnUNet_preprocessed: ${nnUNet_preprocessed}"
+echo "nnUNet_results: ${nnUNet_results}"
 exec "${CMD[@]}"

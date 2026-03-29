@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "stage": "stage1",
+  "generated_at": "2026-03-29T21:30:00+00:00",
+  "case_count": 1,
+  "cases": [
+    {
+      "case_id": "PACG_late__CaseAlpha__R",
+      "case_key": "CaseAlpha_OD",
+      "patient_name": "CaseAlpha",
+      "patient_id": "CaseAlpha",
+      "laterality": "R",
+      "diagnosis": "PACG",
+      "stage_label": "late",
+      "source_excel": "C:\\Users\\64198\\.codex\\worktrees\\1640\\OCT-ONH-main\\cache\\tmp\\cloud_stability_tests\\ac59d90aab144f6db7601ac271edfa45\\PACG_late.xlsx",
+      "source_row_index": 2,
+      "input_root": null,
+      "stage": "stage1",
+      "status": "completed",
+      "stage1_root": "C:\\Users\\64198\\.codex\\worktrees\\1640\\OCT-ONH-main\\cache\\tmp\\cloud_stability_tests\\ac59d90aab144f6db7601ac271edfa45\\runs\\stage1\\PACG_late__CaseAlpha__R",
+      "stage2_root": "C:\\Users\\64198\\.codex\\worktrees\\1640\\OCT-ONH-main\\cache\\tmp\\cloud_stability_tests\\ac59d90aab144f6db7601ac271edfa45\\runs\\stage2\\PACG_late__CaseAlpha__R",
+      "stage_root": "C:\\Users\\64198\\.codex\\worktrees\\1640\\OCT-ONH-main\\cache\\tmp\\cloud_stability_tests\\ac59d90aab144f6db7601ac271edfa45\\runs\\stage1\\PACG_late__CaseAlpha__R",
+      "low_confidence": false,
+      "manual_review_pending": true,
+      "manual_review_pending_reason": "stage1_completed_waiting_for_manual_review",
+      "error_message": null,
+      "skipped": false
+    }
+  ]
+}

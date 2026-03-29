@@ -2,12 +2,13 @@ import argparse
 import json
 import os
 import shutil
+import warnings
 from pathlib import Path
 
 import numpy as np
 
 from oct_onh import export_coordinates as workflow_shared
-from oct_onh.excel_manifest import ManifestCase, parse_group_directory_map
+from oct_onh.excel_manifest import ManifestCase
 from oct_onh.workflow_contract import (
     DEFAULT_CONFIG_PATH,
     STAGE1_SCHEMA_VERSION,
@@ -275,6 +276,12 @@ def run_stage1(
     group_root=None,
     group_directory_map=None,
 ) -> dict:
+    if group_directory_map is not None:
+        warnings.warn(
+            'group_directory_map is deprecated and no longer required by the cloud main path.',
+            DeprecationWarning,
+            stacklevel=2,
+        )
     stage1_root_path = resolve_stage1_root(stage1_root)
     paths = stage1_layout(stage1_root_path)
     manifest_case = _normalize_manifest_case(manifest_case)
@@ -462,14 +469,11 @@ def run_stage1(
 
 def _resolve_cli_paths(args) -> dict:
     config = load_json_config(args.config)
-    group_directory_map = parse_group_directory_map(
-        args.group_directory_map if args.group_directory_map is not None else config.get('group_directory_map')
-    )
     return {
         'excel_files': args.excel_file or config.get('excel_files'),
         'excel_dir': args.excel_dir if args.excel_dir is not None else config.get('excel_dir'),
-        'group_root': args.group_root if args.group_root is not None else config.get('group_root') or os.environ.get('OCT_DATA_ROOT'),
-        'group_directory_map': group_directory_map,
+        'group_root': args.group_root if args.group_root is not None else config.get('group_root') or os.environ.get('OCT_DATA_ROOT') or str(resolve_input_root()),
+        'group_directory_map': config.get('group_directory_map'),
         'stage1_root': args.stage1_root if args.stage1_root is not None else config.get('stage1_root') or str(resolve_stage1_root()),
         'stage1_root_template': args.stage1_root_template if args.stage1_root_template is not None else config.get('stage1_root_template'),
         'stage2_root_template': args.stage2_root_template if args.stage2_root_template is not None else config.get('stage2_root_template'),
@@ -484,7 +488,6 @@ def main(argv=None) -> int:
     parser.add_argument('--excel-file', action='append', default=None)
     parser.add_argument('--excel-dir', default=None)
     parser.add_argument('--group-root', default=None)
-    parser.add_argument('--group-directory-map', default=None)
     parser.add_argument('--stage1-root', default=None)
     parser.add_argument('--stage1-root-template', default=None)
     parser.add_argument('--stage2-root-template', default=None)

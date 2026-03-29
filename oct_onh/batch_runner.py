@@ -1,18 +1,18 @@
 import argparse
 import json
+import warnings
 from pathlib import Path
 
-from oct_onh.excel_manifest import load_excel_manifest, parse_group_directory_map
+from oct_onh.excel_manifest import load_excel_manifest
 from oct_onh.stage1_runner import run_stage1
 from oct_onh.stage2_runner import run_stage2
 from oct_onh.workflow_contract import (
-    DEFAULT_BATCH_STAGE1_ROOT,
-    DEFAULT_BATCH_STAGE2_ROOT,
     DEFAULT_CONFIG_PATH,
     build_batch_manifest,
     load_json_config,
     read_json,
     resolve_bool_priority,
+    resolve_input_root,
     resolve_output_root,
     resolve_priority_value,
     resolve_weights_root,
@@ -136,6 +136,12 @@ def run_stage1_batch(
     nnunet_results_root=None,
     force=False,
 ) -> dict:
+    if group_directory_map is not None:
+        warnings.warn(
+            'group_directory_map is deprecated and no longer required by the cloud main path.',
+            DeprecationWarning,
+            stacklevel=2,
+        )
     manifest_cases = load_excel_manifest(excel_files=excel_files, excel_dir=excel_dir)
     default_stage1_root = resolve_output_root() / 'stage1'
     default_stage2_root = resolve_output_root() / 'stage2'
@@ -267,14 +273,11 @@ def run_stage2_batch(cases_root=None, case_list_path=None, stage1_root_template=
 
 def _resolve_stage1_batch_args(args) -> dict:
     config = load_json_config(args.config)
-    group_directory_map = parse_group_directory_map(
-        args.group_directory_map if args.group_directory_map is not None else config.get('group_directory_map')
-    )
     return {
         'excel_files': args.excel_file or config.get('excel_files'),
         'excel_dir': args.excel_dir if args.excel_dir is not None else config.get('excel_dir'),
-        'group_root': resolve_priority_value(args.group_root, config, 'group_root', 'OCT_DATA_ROOT', None),
-        'group_directory_map': group_directory_map,
+        'group_root': resolve_priority_value(args.group_root, config, 'group_root', 'OCT_DATA_ROOT', str(resolve_input_root())),
+        'group_directory_map': config.get('group_directory_map'),
         'stage1_root': resolve_priority_value(args.stage1_root, config, 'stage1_root', 'OCT_ONH_STAGE1_ROOT', None),
         'stage1_root_template': resolve_priority_value(args.stage1_root_template, config, 'stage1_root_template', 'OCT_ONH_STAGE1_ROOT_TEMPLATE', None),
         'stage2_root_template': resolve_priority_value(args.stage2_root_template, config, 'stage2_root_template', 'OCT_ONH_STAGE2_ROOT_TEMPLATE', None),
@@ -301,7 +304,6 @@ def stage1_batch_main(argv=None) -> int:
     parser.add_argument('--excel-file', action='append', default=None)
     parser.add_argument('--excel-dir', default=None)
     parser.add_argument('--group-root', default=None)
-    parser.add_argument('--group-directory-map', default=None)
     parser.add_argument('--stage1-root', default=None)
     parser.add_argument('--stage1-root-template', default=None)
     parser.add_argument('--stage2-root-template', default=None)

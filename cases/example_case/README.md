@@ -15,6 +15,16 @@
 - `weicai/*.png`
 - `metadata/*.json` 可选
 
+组目录规则已经内置：
+
+- `PACG_late -> ${OCT_DATA_ROOT}/PACG_late`
+- `PACG_early -> ${OCT_DATA_ROOT}/PACG_early`
+- `PACG_middle -> ${OCT_DATA_ROOT}/PACG_middle`
+- `POAG_late -> ${OCT_DATA_ROOT}/POAG_late`
+- `POAG_early -> ${OCT_DATA_ROOT}/POAG_early`
+- `POAG_middle -> ${OCT_DATA_ROOT}/POAG_middle`
+- `normal_control -> ${OCT_DATA_ROOT}/normal_control`
+
 当前主要脚本：
 
 - `scripts/bootstrap_cloud.sh`

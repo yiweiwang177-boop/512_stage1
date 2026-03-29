@@ -14,23 +14,25 @@
 3. 环境变量
 4. repo 内安全默认值
 
-推荐云端环境变量：
+推荐环境变量：
 
 - `OCT_DATA_ROOT`
 - `OCT_WEIGHTS_ROOT`
 - `OCT_OUTPUT_ROOT`
 
-推荐目录约定：
-
-- 输入数据根目录：`OCT_DATA_ROOT`
-- 权重根目录：`OCT_WEIGHTS_ROOT`
-- 输出根目录：`OCT_OUTPUT_ROOT`
-
-Stage1 当前主链是 Excel 驱动：
+当前云端主链约定：
 
 - Excel 通过 `--excel-file` 或 `--excel-dir`
-- 图像通过 `--group-root` 或 `OCT_DATA_ROOT`
-- `group_directory_map` 推荐显式提供真实数据目录映射
+- 组目录规则内置，不再需要 `group_directory_map.json`
+- Excel basename 只允许：
+  - `PACG_late`
+  - `PACG_early`
+  - `PACG_middle`
+  - `POAG_late`
+  - `POAG_early`
+  - `POAG_middle`
+  - `normal_control`
+- 每个 group 直接映射到 `${OCT_DATA_ROOT}/<group_key>`
 
 当前输入约定：
 
@@ -46,4 +48,4 @@ Stage1 当前主链是 Excel 驱动：
 - `${OCT_OUTPUT_ROOT}/stage2/{case_id}`，默认回落到 `runs/stage2/{case_id}`
 - batch manifest 默认写到 `${OCT_OUTPUT_ROOT}`，默认回落到 `runs/`
 
-本目录中的 `workflow.config.example.json` 展示的是云端/本地都可用的最小配置模板。
+`OCT_WEIGHTS_ROOT` 是用户侧“权重根目录”变量，在 nnUNet 运行时对应 `nnUNet_results` 根目录语义。
