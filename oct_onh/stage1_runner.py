@@ -53,7 +53,8 @@ def _required_stage1_artifacts(stage1_root: Path) -> list[Path]:
 
 def _required_stage1_artifacts_for_mode(stage1_root: Path, metadata_only: bool) -> list[Path]:
     if metadata_only:
-        return [stage1_layout(stage1_root)['stage1_results']]
+        paths = stage1_layout(stage1_root)
+        return [paths['stage1_results'], paths['volume_geometry_ready']]
     return _required_stage1_artifacts(stage1_root)
 
 
@@ -85,6 +86,20 @@ def _stage1_angle_source(slice_case) -> str:
 def _center_coordinates(image_shape: tuple[int, int]) -> tuple[float, float]:
     image_height, image_width = image_shape
     return float(image_width / 2), float(image_height / 2)
+
+
+def _build_volume_stage1_summary_slices(slice_results: list[dict]) -> list[dict]:
+    return [
+        {
+            'slice_stem': item['slice_stem'],
+            'filename': item['filename'],
+            'source_slice_index_1based': item['source_slice_index_1based'],
+            'array_slice_index_0based': item['array_slice_index_0based'],
+            'processed_order': item['processed_order'],
+            'structural_status': 'geometry_ready',
+        }
+        for item in slice_results
+    ]
 
 
 def _review_points_from_structural(structural_result: dict) -> dict:
@@ -304,8 +319,10 @@ def run_stage1(
             'workflow_stage': 'stage1',
             'case_id': status_payload.get('case_id', case_id_hint),
             'case_key': status_payload.get('case_key'),
+            'input_kind': 'volume_512_dicom' if metadata_only_volume else 'radial_12_jpg',
             'stage1_root': str(stage1_root_path),
             'stage1_results_path': str(paths['stage1_results']),
+            'volume_geometry_ready_path': str(paths['volume_geometry_ready']) if metadata_only_volume else None,
             'segmentation_stack_path': None if metadata_only_volume else str(paths['segmentation_stack']),
             'low_conf_summary_path': None if metadata_only_volume else str(paths['low_conf_summary']),
             'low_conf_stems_path': None if metadata_only_volume else str(paths['low_conf_stems']),
@@ -317,22 +334,91 @@ def run_stage1(
         }
 
     try:
-        case = workflow_shared._load_xu_lingxi_case(
-            input_root=input_root_path,
-            manifest_case=manifest_case,
-            group_root=group_root,
-            group_directory_map=group_directory_map,
-        )
+        volume_bundle = None
+        if metadata_only_volume:
+            if manifest_case is None:
+                raise workflow_shared.CoordinateExportError('512 direct geometry requires a manifest_case.')
+            if group_root is None:
+                raise workflow_shared.CoordinateExportError('Manifest-driven Stage1 requires a group_root.')
+            volume_bundle = workflow_shared.load_volume_geometry_bundle(
+                manifest_case=manifest_case,
+                group_root=Path(group_root).expanduser().resolve(),
+                group_directory_map=group_directory_map,
+            )
+            case = volume_bundle.case
+        else:
+            case = workflow_shared._load_xu_lingxi_case(
+                input_root=input_root_path,
+                manifest_case=manifest_case,
+                group_root=group_root,
+                group_directory_map=group_directory_map,
+            )
         running_status = start_status(paths['status'], case.case_id, case.case_key, 'stage1')
         if case.input_kind == 'volume_512_dicom':
-            slice_entries = workflow_shared.build_volume_stage1_slice_entries(case)
-            review_selected_slices = workflow_shared.select_temporary_volume_review_slices(slice_entries)
+            if volume_bundle is None:
+                raise workflow_shared.CoordinateExportError('Missing 512 volume bundle for direct geometry workflow.')
+            workflow_shared.verify_workflow_dependencies()
+            weights_root = resolve_weights_root(nnunet_results_root)
+            weights_path = workflow_shared._resolve_workflow_weights_path(weights_root)
+            segmentation, inference_runtime = workflow_shared._run_inference_on_image_stack(
+                volume_bundle.processed_stack,
+                weights_path,
+                prefer_cuda=True,
+                return_runtime_info=True,
+            )
+            workflow_shared._validate_segmentation_shape(
+                segmentation,
+                case.image_shape[0],
+                case.image_shape[1],
+                len(case.slices),
+            )
+            extraction_start = workflow_shared.time.perf_counter()
+            slice_results = []
+            for slice_case, preprocessing_item, original_image, mask_2d in zip(
+                case.slices,
+                volume_bundle.preprocessing,
+                volume_bundle.processed_stack,
+                segmentation,
+            ):
+                slice_results.append(
+                    workflow_shared._extract_volume_geometry_slice(
+                        slice_case=slice_case,
+                        preprocessing_item=preprocessing_item,
+                        mask_2d=mask_2d,
+                        original_image=original_image,
+                        spacing_metadata=volume_bundle.spacing_metadata,
+                    )
+                )
+            extraction_seconds = workflow_shared.time.perf_counter() - extraction_start
+            assembly_start = workflow_shared.time.perf_counter()
+            timings = {
+                **volume_bundle.timings,
+                'model_inference_seconds': inference_runtime.pop('forward_seconds'),
+                'postprocessing_coordinate_extraction_seconds': extraction_seconds,
+            }
+            geometry_artifact = workflow_shared.build_volume_geometry_artifact(
+                case=case,
+                slice_results=slice_results,
+                spacing_metadata=volume_bundle.spacing_metadata,
+                manifest_case=manifest_case,
+                inference_runtime=inference_runtime,
+                timings=timings,
+            )
+            timings['geometry_assembly_seconds'] = workflow_shared.time.perf_counter() - assembly_start
+            geometry_artifact['timings'] = {
+                **timings,
+                'geometry_assembly_seconds': timings['geometry_assembly_seconds'],
+            }
+            write_start = workflow_shared.time.perf_counter()
+            write_json(paths['volume_geometry_ready'], geometry_artifact, compact=False)
+            geometry_artifact['timings']['artifact_writing_seconds'] = workflow_shared.time.perf_counter() - write_start
+            write_json(paths['volume_geometry_ready'], geometry_artifact, compact=False)
             image_height, image_width = case.image_shape
             x_center, y_center = _center_coordinates(case.image_shape)
             stage1_results = {
                 'schema_version': STAGE1_SCHEMA_VERSION,
                 'workflow_stage': 'stage1',
-                'workflow_mode': '512_step2a_metadata_only',
+                'workflow_mode': '512_direct_geometry',
                 'case_id': case.case_id,
                 'case_key': case.case_key,
                 'patient_name': case.patient_name,
@@ -352,10 +438,10 @@ def run_stage1(
                 'source_excel': manifest_case.source_excel if manifest_case is not None else None,
                 'source_excel_basename': manifest_case.source_excel_basename if manifest_case is not None else None,
                 'source_row_index': manifest_case.source_row_index if manifest_case is not None else None,
-                'source': 'dicom_disc_range_metadata_only',
+                'source': 'nnunet_inference_volume_geometry',
                 'input_kind': case.input_kind,
-                'slice_count': len(slice_entries),
-                'n_slices': len(slice_entries),
+                'slice_count': len(slice_results),
+                'n_slices': len(slice_results),
                 'image_width': int(image_width),
                 'image_height': int(image_height),
                 'x_center': x_center,
@@ -373,11 +459,9 @@ def run_stage1(
                 'source_volume_slice_count': case.source_volume_slice_count,
                 'resolved_volume_path': str(case.resolved_volume_path) if case.resolved_volume_path is not None else None,
                 'resolved_volume_filename': case.resolved_volume_path.name if case.resolved_volume_path is not None else None,
-                'review_selection_policy': workflow_shared.TEMPORARY_VOLUME_REVIEW_SELECTION_POLICY,
-                'review_selected_slices': review_selected_slices,
-                'stage2_ready': False,
-                'stage2_blocker': '512_step2a_metadata_only_no_structural_outputs',
+                'physical_3d_status': geometry_artifact['physical_3d_status'],
                 'artifacts': {
+                    'volume_geometry_ready': relative_path(stage1_root_path, paths['volume_geometry_ready']),
                     'segmentation_stack': None,
                     'low_conf_summary': None,
                     'low_conf_stems': None,
@@ -385,7 +469,9 @@ def run_stage1(
                     'qc_selection': None,
                     'status': relative_path(stage1_root_path, paths['status']),
                 },
-                'slices': slice_entries,
+                'timings': geometry_artifact['timings'],
+                'inference_runtime': geometry_artifact['inference_runtime'],
+                'slices': _build_volume_stage1_summary_slices(slice_results),
                 'provenance': {
                     'input_root': str(case.input_root),
                     'resolved_volume_path_debug': str(case.resolved_volume_path) if case.resolved_volume_path is not None else None,
@@ -400,12 +486,14 @@ def run_stage1(
                 'workflow_stage': 'stage1',
                 'case_id': case.case_id,
                 'case_key': case.case_key,
+                'input_kind': case.input_kind,
                 'patient_name': case.patient_name,
                 'laterality': case.laterality,
                 'diagnosis': case.diagnosis,
                 'stage': case.stage,
                 'stage1_root': str(stage1_root_path),
                 'stage1_results_path': str(paths['stage1_results']),
+                'volume_geometry_ready_path': str(paths['volume_geometry_ready']),
                 'segmentation_stack_path': None,
                 'low_conf_summary_path': None,
                 'low_conf_stems_path': None,
@@ -522,12 +610,14 @@ def run_stage1(
             'workflow_stage': 'stage1',
             'case_id': case.case_id,
             'case_key': case.case_key,
+            'input_kind': 'radial_12_jpg',
             'patient_name': case.patient_name,
             'laterality': case.laterality,
             'diagnosis': case.diagnosis,
             'stage': case.stage,
             'stage1_root': str(stage1_root_path),
             'stage1_results_path': str(paths['stage1_results']),
+            'volume_geometry_ready_path': None,
             'segmentation_stack_path': str(paths['segmentation_stack']),
             'low_conf_summary_path': str(low_conf_summary_path),
             'low_conf_stems_path': str(low_conf_stems_path),

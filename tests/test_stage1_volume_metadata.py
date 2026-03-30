@@ -14,7 +14,7 @@ from oct_onh.stage1_runner import run_stage1
 
 
 class Stage1VolumeMetadataTests(unittest.TestCase):
-    def test_stage1_volume_metadata_only_writes_processed_and_review_selected_slices(self):
+    def test_stage1_volume_writes_direct_geometry_artifact(self):
         root = self._tmp_root()
         group_dir = root / 'PACG_early'
         group_dir.mkdir(parents=True, exist_ok=True)
@@ -24,20 +24,96 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         self._write_dicom_volume(left_eye, np.arange(10 * 6 * 8, dtype=np.uint8).reshape(10, 6, 8))
         stage1_root = root / 'stage1_volume'
 
-        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', side_effect=AssertionError('should not run inference deps')):
+        def fake_run_inference(image_stack, weights_path, *, prefer_cuda=False, return_runtime_info=False):
+            segmentation = np.zeros_like(image_stack, dtype=np.uint8)
+            runtime = {
+                'torch_cuda_is_available': False,
+                'torch_version_cuda': None,
+                'requested_device': 'cpu',
+                'model_device': 'cpu',
+                'input_container_type': 'numpy.ndarray',
+                'input_tensor_device': 'nnunet_internal_transfer',
+                'input_tensor_device_note': 'test',
+                'gpu_name': None,
+                'forward_seconds': 0.01,
+            }
+            if return_runtime_info:
+                return segmentation, runtime
+            return segmentation
+
+        def fake_extract_volume_geometry_slice(*, slice_case, preprocessing_item, mask_2d, original_image, spacing_metadata):
+            left = [1, 2]
+            right = [6, 2]
+            ilm = [[1, 1], [2, 1], [3, 1], [4, 1]]
+            return {
+                'slice_stem': slice_case.slice_stem,
+                'filename': slice_case.filename,
+                'source_slice_index_1based': int(slice_case.source_slice_index_1based),
+                'array_slice_index_0based': int(slice_case.array_slice_index_0based),
+                'processed_order': int(slice_case.processed_order),
+                'image_shape': [int(slice_case.image_shape[0]), int(slice_case.image_shape[1])],
+                'preprocessing': preprocessing_item,
+                'bmo_2d_px': {'left': left, 'right': right},
+                'ilm_2d_px': ilm,
+                'bmo_3d_native_index': {
+                    'left': {
+                        'in_slice_lateral_px': left[0],
+                        'in_slice_depth_px': left[1],
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    },
+                    'right': {
+                        'in_slice_lateral_px': right[0],
+                        'in_slice_depth_px': right[1],
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    },
+                },
+                'ilm_3d_native_index': [
+                    {
+                        'in_slice_lateral_px': point[0],
+                        'in_slice_depth_px': point[1],
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    }
+                    for point in ilm
+                ],
+                'bmo_3d_native_physical': {
+                    'left': {
+                        'in_slice_lateral_mm': 0.03,
+                        'in_slice_depth_mm': 0.01,
+                        'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                    },
+                    'right': {
+                        'in_slice_lateral_mm': 0.18,
+                        'in_slice_depth_mm': 0.01,
+                        'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                    },
+                },
+                'ilm_3d_native_physical': [
+                    {
+                        'in_slice_lateral_mm': 0.03 * point[0],
+                        'in_slice_depth_mm': 0.01 * point[1],
+                        'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                    }
+                    for point in ilm
+                ],
+            }
+
+        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=stage1_root / 'weights'), \
+             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', side_effect=fake_run_inference), \
+             mock.patch('oct_onh.export_coordinates._extract_volume_geometry_slice', side_effect=fake_extract_volume_geometry_slice):
             result = run_stage1(
                 manifest_case=self._manifest_case(),
                 group_root=root,
                 stage1_root=stage1_root,
             )
 
-        self.assertIsNone(result['segmentation_stack_path'])
+        self.assertEqual(result['input_kind'], 'volume_512_dicom')
         self.assertIsNone(result['review_bundle_dir'])
         payload = json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))
-        self.assertEqual(payload['workflow_mode'], '512_step2a_metadata_only')
+        geometry = json.loads(Path(result['volume_geometry_ready_path']).read_text(encoding='utf-8'))
+        self.assertEqual(payload['workflow_mode'], '512_direct_geometry')
         self.assertEqual(payload['input_kind'], 'volume_512_dicom')
-        self.assertFalse(payload['stage2_ready'])
-        self.assertEqual(payload['stage2_blocker'], '512_step2a_metadata_only_no_structural_outputs')
+        self.assertEqual(payload['artifacts']['volume_geometry_ready'], 'volume_geometry_ready.json')
         self.assertEqual(payload['resolved_volume_filename'], right_eye.name)
         self.assertEqual(payload['disc_slice_start'], 2)
         self.assertEqual(payload['disc_slice_end'], 8)
@@ -47,13 +123,104 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         self.assertEqual(payload['slices'][0]['source_slice_index_1based'], 2)
         self.assertEqual(payload['slices'][0]['array_slice_index_0based'], 1)
         self.assertEqual(payload['slices'][0]['processed_order'], 0)
-        self.assertEqual(payload['slices'][-1]['source_slice_index_1based'], 8)
-        self.assertEqual(payload['slices'][-1]['array_slice_index_0based'], 7)
-        self.assertEqual(payload['review_selection_policy'], 'temporary_step2a_metadata_only')
-        self.assertTrue(payload['review_selected_slices'])
-        self.assertTrue(all(item['slice_stem'] in {entry['slice_stem'] for entry in payload['slices']} for item in payload['review_selected_slices']))
         self.assertIsNone(payload['artifacts']['review_bundle_dir'])
         self.assertIsNone(payload['artifacts']['qc_selection'])
+        self.assertEqual(geometry['artifact_kind'], 'volume_geometry_ready')
+        self.assertEqual(geometry['coordinate_system']['axis_order'], ['in_slice_lateral', 'in_slice_depth', 'inter_slice'])
+        self.assertIn('raw_dicom_geometry', geometry['spacing_metadata'])
+        self.assertIn('derivation_map', geometry['spacing_metadata'])
+        self.assertIn('verification', geometry['spacing_metadata'])
+        self.assertIn('PixelSpacing', geometry['spacing_metadata']['raw_dicom_geometry'])
+        self.assertIn('timings', geometry)
+        self.assertIn('inference_runtime', geometry)
+        self.assertEqual(geometry['physical_3d_status'], 'verified_native_spacing_ready')
+        first_slice = geometry['slices'][0]
+        self.assertIn('bmo_2d_px', first_slice)
+        self.assertIn('ilm_2d_px', first_slice)
+        self.assertIn('bmo_3d_native_index', first_slice)
+        self.assertIn('ilm_3d_native_index', first_slice)
+        self.assertNotIn('rnfl_top', first_slice)
+        self.assertIsNotNone(first_slice['bmo_3d_native_physical'])
+
+    def test_stage1_volume_defers_physical_points_without_verified_inter_slice_spacing(self):
+        root = self._tmp_root()
+        group_dir = root / 'PACG_early'
+        group_dir.mkdir(parents=True, exist_ok=True)
+        right_eye = group_dir / 'Alice_OD_volume_001.dcm'
+        self._write_dicom_volume(
+            right_eye,
+            np.arange(10 * 6 * 8, dtype=np.uint8).reshape(10, 6, 8),
+            include_spacing_between_slices=False,
+        )
+
+        def fake_run_inference(image_stack, weights_path, *, prefer_cuda=False, return_runtime_info=False):
+            segmentation = np.zeros_like(image_stack, dtype=np.uint8)
+            runtime = {
+                'torch_cuda_is_available': False,
+                'torch_version_cuda': None,
+                'requested_device': 'cpu',
+                'model_device': 'cpu',
+                'input_container_type': 'numpy.ndarray',
+                'input_tensor_device': 'nnunet_internal_transfer',
+                'input_tensor_device_note': 'test',
+                'gpu_name': None,
+                'forward_seconds': 0.01,
+            }
+            if return_runtime_info:
+                return segmentation, runtime
+            return segmentation
+
+        def fake_extract_volume_geometry_slice(*, slice_case, preprocessing_item, mask_2d, original_image, spacing_metadata):
+            ilm = [[1, 1], [2, 1]]
+            return {
+                'slice_stem': slice_case.slice_stem,
+                'filename': slice_case.filename,
+                'source_slice_index_1based': int(slice_case.source_slice_index_1based),
+                'array_slice_index_0based': int(slice_case.array_slice_index_0based),
+                'processed_order': int(slice_case.processed_order),
+                'image_shape': [int(slice_case.image_shape[0]), int(slice_case.image_shape[1])],
+                'preprocessing': preprocessing_item,
+                'bmo_2d_px': {'left': [1, 2], 'right': [6, 2]},
+                'ilm_2d_px': ilm,
+                'bmo_3d_native_index': {
+                    'left': {
+                        'in_slice_lateral_px': 1,
+                        'in_slice_depth_px': 2,
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    },
+                    'right': {
+                        'in_slice_lateral_px': 6,
+                        'in_slice_depth_px': 2,
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    },
+                },
+                'ilm_3d_native_index': [
+                    {
+                        'in_slice_lateral_px': point[0],
+                        'in_slice_depth_px': point[1],
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    }
+                    for point in ilm
+                ],
+                'bmo_3d_native_physical': None,
+                'ilm_3d_native_physical': None,
+            }
+
+        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=root / 'weights'), \
+             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', side_effect=fake_run_inference), \
+             mock.patch('oct_onh.export_coordinates._extract_volume_geometry_slice', side_effect=fake_extract_volume_geometry_slice):
+                result = run_stage1(
+                    manifest_case=self._manifest_case(),
+                    group_root=root,
+                    stage1_root=root / 'stage1_missing_spacing',
+                )
+
+        geometry = json.loads(Path(result['volume_geometry_ready_path']).read_text(encoding='utf-8'))
+        self.assertEqual(geometry['physical_3d_status'], 'deferred_unverified_inter_slice_spacing')
+        self.assertFalse(geometry['spacing_metadata']['verification']['inter_slice_spacing_verified'])
+        self.assertIsNone(geometry['bmo_point_set_3d_native_physical'])
+        self.assertIsNone(geometry['ilm_point_cloud_3d_native_physical'])
 
     def test_stage1_volume_disc_range_out_of_bounds_fails_clearly(self):
         root = self._tmp_root()
@@ -135,7 +302,7 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         return ManifestCase(**payload)
 
     @staticmethod
-    def _write_dicom_volume(path: Path, volume: np.ndarray) -> None:
+    def _write_dicom_volume(path: Path, volume: np.ndarray, *, include_spacing_between_slices: bool = True) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         file_meta = Dataset()
         file_meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
@@ -152,6 +319,10 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         ds.Rows = int(volume.shape[1])
         ds.Columns = int(volume.shape[2])
         ds.NumberOfFrames = int(volume.shape[0])
+        ds.PixelSpacing = ['0.01', '0.03']
+        ds.SliceThickness = '0.40'
+        if include_spacing_between_slices:
+            ds.SpacingBetweenSlices = '0.20'
         ds.BitsAllocated = 8
         ds.BitsStored = 8
         ds.HighBit = 7

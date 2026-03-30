@@ -26,6 +26,7 @@ class ONHSegmentationModel():
 
     def __init__(self, path=None, device='cuda'):
         torch._dynamo.config.suppress_errors = True
+        self.device = torch.device(device)
         # instantiate the nnUNetPredictor
         self.predictor = nnUNetPredictor(
             tile_step_size=0.5,
@@ -33,7 +34,7 @@ class ONHSegmentationModel():
             use_mirroring=True,
             verbose=False,
             verbose_preprocessing=False,
-            device=torch.device(device),
+            device=self.device,
             allow_tqdm=True)
 
         if path is None:
@@ -48,7 +49,7 @@ class ONHSegmentationModel():
                 checkpoint_name='checkpoint_final.pth'
             )
         self.props = {'spacing': (999, 1, 1)}
-        
+
     def predict(self, im_3d):
         volume_to_predict = np.expand_dims(im_3d/255, 0)
         result = self.predictor.predict_from_list_of_npy_arrays(
@@ -60,3 +61,7 @@ class ONHSegmentationModel():
             num_processes_segmentation_export=1,
         )
         return result[0]
+
+    def runtime_device(self):
+        predictor_device = getattr(self.predictor, 'device', None)
+        return predictor_device if predictor_device is not None else self.device

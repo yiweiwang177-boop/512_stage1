@@ -150,6 +150,7 @@ def stage1_layout(stage1_root: Path) -> dict:
     return {
         'root': root,
         'stage1_results': root / 'stage1_results.json',
+        'volume_geometry_ready': root / 'volume_geometry_ready.json',
         'segmentation_stack': root / 'segmentation_stack.npy',
         'low_conf_summary': root / 'low_conf_summary.json',
         'low_conf_stems': root / 'low_conf_stems.txt',

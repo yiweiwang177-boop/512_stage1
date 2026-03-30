@@ -31,6 +31,7 @@ def _batch_output_root(output_root=None) -> Path:
 
 
 def _stage1_manifest_entry(result: dict, manifest_case, stage1_root: str, stage2_root: str, low_confidence: bool) -> dict:
+    geometry_complete = result.get('volume_geometry_ready_path') is not None
     return {
         'case_id': result['case_id'],
         'case_key': result.get('case_key'),
@@ -48,8 +49,8 @@ def _stage1_manifest_entry(result: dict, manifest_case, stage1_root: str, stage2
         'stage2_root': stage2_root,
         'stage_root': stage1_root,
         'low_confidence': low_confidence,
-        'manual_review_pending': True,
-        'manual_review_pending_reason': 'stage1_completed_waiting_for_manual_review',
+        'manual_review_pending': not geometry_complete,
+        'manual_review_pending_reason': None if geometry_complete else 'stage1_completed_waiting_for_manual_review',
         'error_message': None,
         'skipped': result.get('skipped', False),
     }
@@ -134,6 +135,7 @@ def run_stage1_batch(
     stage1_root_template=None,
     stage2_root_template=None,
     nnunet_results_root=None,
+    max_cases=None,
     force=False,
 ) -> dict:
     if group_directory_map is not None:
@@ -143,6 +145,8 @@ def run_stage1_batch(
             stacklevel=2,
         )
     manifest_cases = load_excel_manifest(excel_files=excel_files, excel_dir=excel_dir)
+    if max_cases is not None:
+        manifest_cases = manifest_cases[:max_cases]
     default_stage1_root = resolve_output_root() / 'stage1'
     default_stage2_root = resolve_output_root() / 'stage2'
     if stage1_root is not None and len(manifest_cases) != 1:
@@ -282,6 +286,7 @@ def _resolve_stage1_batch_args(args) -> dict:
         'stage1_root_template': resolve_priority_value(args.stage1_root_template, config, 'stage1_root_template', 'OCT_ONH_STAGE1_ROOT_TEMPLATE', None),
         'stage2_root_template': resolve_priority_value(args.stage2_root_template, config, 'stage2_root_template', 'OCT_ONH_STAGE2_ROOT_TEMPLATE', None),
         'nnunet_results_root': resolve_priority_value(args.nnunet_results_root, config, 'nnunet_results_root', 'OCT_WEIGHTS_ROOT', str(resolve_weights_root())),
+        'max_cases': args.max_cases if args.max_cases is not None else config.get('max_cases'),
         'force': resolve_bool_priority(args.force, config, 'force', 'OCT_ONH_FORCE', False),
     }
 
@@ -308,6 +313,7 @@ def stage1_batch_main(argv=None) -> int:
     parser.add_argument('--stage1-root-template', default=None)
     parser.add_argument('--stage2-root-template', default=None)
     parser.add_argument('--nnunet-results-root', default=None)
+    parser.add_argument('--max-cases', type=int, default=None)
     parser.add_argument('--force', action='store_true', default=None)
     args = parser.parse_args(argv)
     try:
