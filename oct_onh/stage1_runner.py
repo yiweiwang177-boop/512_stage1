@@ -51,6 +51,12 @@ def _required_stage1_artifacts(stage1_root: Path) -> list[Path]:
     ]
 
 
+def _required_stage1_artifacts_for_mode(stage1_root: Path, metadata_only: bool) -> list[Path]:
+    if metadata_only:
+        return [stage1_layout(stage1_root)['stage1_results']]
+    return _required_stage1_artifacts(stage1_root)
+
+
 def _normalize_manifest_case(manifest_case) -> ManifestCase | None:
     if manifest_case is None:
         return None
@@ -285,13 +291,14 @@ def run_stage1(
     stage1_root_path = resolve_stage1_root(stage1_root)
     paths = stage1_layout(stage1_root_path)
     manifest_case = _normalize_manifest_case(manifest_case)
+    metadata_only_volume = workflow_shared._is_volume_manifest_case(manifest_case)
     input_root_path = resolve_input_root(input_root) if input_root is not None else None
     case_id_hint = manifest_case.case_id if manifest_case is not None else (
         input_root_path.parent.name if input_root_path is not None and input_root_path.name == 'input' else (input_root_path.name if input_root_path is not None else stage1_root_path.name)
     )
     running_status = None
 
-    if not force and is_stage_complete(paths['status'], _required_stage1_artifacts(stage1_root_path)):
+    if not force and is_stage_complete(paths['status'], _required_stage1_artifacts_for_mode(stage1_root_path, metadata_only_volume)):
         status_payload = read_status(paths['status']) or {}
         return {
             'workflow_stage': 'stage1',
@@ -299,11 +306,11 @@ def run_stage1(
             'case_key': status_payload.get('case_key'),
             'stage1_root': str(stage1_root_path),
             'stage1_results_path': str(paths['stage1_results']),
-            'segmentation_stack_path': str(paths['segmentation_stack']),
-            'low_conf_summary_path': str(paths['low_conf_summary']),
-            'low_conf_stems_path': str(paths['low_conf_stems']),
-            'review_bundle_dir': str(paths['review_bundle_dir']),
-            'qc_selection_path': str(paths['qc_selection']),
+            'segmentation_stack_path': None if metadata_only_volume else str(paths['segmentation_stack']),
+            'low_conf_summary_path': None if metadata_only_volume else str(paths['low_conf_summary']),
+            'low_conf_stems_path': None if metadata_only_volume else str(paths['low_conf_stems']),
+            'review_bundle_dir': None if metadata_only_volume else str(paths['review_bundle_dir']),
+            'qc_selection_path': None if metadata_only_volume else str(paths['qc_selection']),
             'status_path': str(paths['status']),
             'skipped': True,
             'skip_reason': 'already_completed',
@@ -317,6 +324,102 @@ def run_stage1(
             group_directory_map=group_directory_map,
         )
         running_status = start_status(paths['status'], case.case_id, case.case_key, 'stage1')
+        if case.input_kind == 'volume_512_dicom':
+            slice_entries = workflow_shared.build_volume_stage1_slice_entries(case)
+            review_selected_slices = workflow_shared.select_temporary_volume_review_slices(slice_entries)
+            image_height, image_width = case.image_shape
+            x_center, y_center = _center_coordinates(case.image_shape)
+            stage1_results = {
+                'schema_version': STAGE1_SCHEMA_VERSION,
+                'workflow_stage': 'stage1',
+                'workflow_mode': '512_step2a_metadata_only',
+                'case_id': case.case_id,
+                'case_key': case.case_key,
+                'patient_name': case.patient_name,
+                'patient_id': case.patient_id,
+                'laterality': case.laterality,
+                'diagnosis': case.diagnosis,
+                'stage': case.stage,
+                'sex_code': manifest_case.sex_code if manifest_case is not None else None,
+                'age': manifest_case.age if manifest_case is not None else None,
+                'cct': manifest_case.cct if manifest_case is not None else None,
+                'signal_strength': manifest_case.signal_strength if manifest_case is not None else None,
+                'ad': manifest_case.ad if manifest_case is not None else None,
+                'axial_length': manifest_case.axial_length if manifest_case is not None else None,
+                'md': manifest_case.md if manifest_case is not None else None,
+                'psd': manifest_case.psd if manifest_case is not None else None,
+                'vfi': manifest_case.vfi if manifest_case is not None else None,
+                'source_excel': manifest_case.source_excel if manifest_case is not None else None,
+                'source_excel_basename': manifest_case.source_excel_basename if manifest_case is not None else None,
+                'source_row_index': manifest_case.source_row_index if manifest_case is not None else None,
+                'source': 'dicom_disc_range_metadata_only',
+                'input_kind': case.input_kind,
+                'slice_count': len(slice_entries),
+                'n_slices': len(slice_entries),
+                'image_width': int(image_width),
+                'image_height': int(image_height),
+                'x_center': x_center,
+                'y_center': y_center,
+                'pixel_grid_consistent': case.pixel_grid_consistent,
+                'matched_stems': case.ordered_stems,
+                'matched_filenames': case.ordered_filenames,
+                'metadata_available': case.metadata_available,
+                'ordering_mode': case.ordering_mode,
+                'identity_hints': case.identity_hints,
+                'disc_slice_start': case.disc_slice_start,
+                'disc_slice_end': case.disc_slice_end,
+                'array_slice_start': case.array_slice_start,
+                'array_slice_end': case.array_slice_end,
+                'source_volume_slice_count': case.source_volume_slice_count,
+                'resolved_volume_path': str(case.resolved_volume_path) if case.resolved_volume_path is not None else None,
+                'resolved_volume_filename': case.resolved_volume_path.name if case.resolved_volume_path is not None else None,
+                'review_selection_policy': workflow_shared.TEMPORARY_VOLUME_REVIEW_SELECTION_POLICY,
+                'review_selected_slices': review_selected_slices,
+                'stage2_ready': False,
+                'stage2_blocker': '512_step2a_metadata_only_no_structural_outputs',
+                'artifacts': {
+                    'segmentation_stack': None,
+                    'low_conf_summary': None,
+                    'low_conf_stems': None,
+                    'review_bundle_dir': None,
+                    'qc_selection': None,
+                    'status': relative_path(stage1_root_path, paths['status']),
+                },
+                'slices': slice_entries,
+                'provenance': {
+                    'input_root': str(case.input_root),
+                    'resolved_volume_path_debug': str(case.resolved_volume_path) if case.resolved_volume_path is not None else None,
+                    'generated_at': now_timestamp(),
+                },
+            }
+            write_json(paths['stage1_results'], stage1_results, compact=False)
+            complete_status(paths['status'], running_status)
+            if paths['failure'].exists():
+                paths['failure'].unlink()
+            return {
+                'workflow_stage': 'stage1',
+                'case_id': case.case_id,
+                'case_key': case.case_key,
+                'patient_name': case.patient_name,
+                'laterality': case.laterality,
+                'diagnosis': case.diagnosis,
+                'stage': case.stage,
+                'stage1_root': str(stage1_root_path),
+                'stage1_results_path': str(paths['stage1_results']),
+                'segmentation_stack_path': None,
+                'low_conf_summary_path': None,
+                'low_conf_stems_path': None,
+                'review_bundle_dir': None,
+                'qc_selection_path': None,
+                'status_path': str(paths['status']),
+                'failure_path': str(paths['failure']),
+                'random_qc_image_path': None,
+                'low_conf_qc_image_path': None,
+                'matched_stems': case.ordered_stems,
+                'matched_filenames': case.ordered_filenames,
+                'metadata_available': case.metadata_available,
+                'skipped': False,
+            }
         workflow_shared.verify_workflow_dependencies()
         weights_root = resolve_weights_root(nnunet_results_root)
         weights_path = workflow_shared._resolve_workflow_weights_path(weights_root)

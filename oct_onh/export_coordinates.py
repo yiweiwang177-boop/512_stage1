@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from oct_onh.excel_manifest import ManifestCase
-from oct_onh.loading_utils import load_gzip_binary
+from oct_onh.loading_utils import load_dicom, load_gzip_binary
 from oct_onh.octbscan import OCTBScan
 from oct_onh.opticdisc import (
     OpticDiscCircularBScan,
@@ -25,6 +25,7 @@ from oct_onh.opticdisc import (
     OpticDiscRadialBScan,
     compute_rnfl_mask_2d,
 )
+from oct_onh.volume_case_resolver import VolumeCaseResolutionError, resolve_volume_case
 
 
 HEIDELBERG_LATERALITY = 'R'
@@ -38,6 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 XU_LINGXI_INPUT_ROOT = Path(os.environ.get('OCT_DATA_ROOT', str(REPO_ROOT / 'data')))
 XU_LINGXI_NNUNET_RESULTS_ROOT = Path(os.environ.get('OCT_WEIGHTS_ROOT', str(REPO_ROOT / 'weights')))
 XU_LINGXI_NNUNET_MODEL_SUBPATH = Path('model') / 'nnUNet_plans'
+TEMPORARY_VOLUME_REVIEW_SELECTION_POLICY = 'temporary_step2a_metadata_only'
 
 
 class CoordinateExportError(RuntimeError):
@@ -67,17 +69,20 @@ class ScanExtractionResult:
 class XuLingxiSlice:
     stem: str
     filename: str
-    original_filename: str
-    weicai_filename: str
+    original_filename: str | None
+    weicai_filename: str | None
     slice_stem: str
-    scan_index: int
+    scan_index: int | None
     case_key: str
-    original_path: Path
-    weicai_path: Path
+    original_path: Path | None
+    weicai_path: Path | None
     metadata_path: Path | None
     metadata: dict
     metadata_present: bool
     image_shape: tuple
+    source_slice_index_1based: int | None = None
+    array_slice_index_0based: int | None = None
+    processed_order: int | None = None
 
 
 @dataclass
@@ -93,8 +98,8 @@ class XuLingxiCase:
     source_excel_basename: str | None
     source_row_index: int | None
     input_root: Path
-    originals_dir: Path
-    weicai_dir: Path
+    originals_dir: Path | None
+    weicai_dir: Path | None
     metadata_dir: Path | None
     slices: list
     image_shape: tuple
@@ -104,6 +109,13 @@ class XuLingxiCase:
     ordered_filenames: list
     identity_hints: dict
     pixel_grid_consistent: bool
+    input_kind: str = 'radial_12_jpg'
+    resolved_volume_path: Path | None = None
+    disc_slice_start: int | None = None
+    disc_slice_end: int | None = None
+    array_slice_start: int | None = None
+    array_slice_end: int | None = None
+    source_volume_slice_count: int | None = None
 
     @property
     def stems(self) -> list:
@@ -322,6 +334,18 @@ def _prepare_inference_image_stack(scan_paths: list[Path]) -> tuple[np.ndarray, 
         images.append(image)
         preprocessing.append(info)
     return np.stack(images, axis=0), preprocessing
+
+
+def _volume_slice_preprocessing(slice_path: Path, image_shape: tuple[int, int], source_slice_index_1based: int) -> dict:
+    return {
+        'path': str(slice_path),
+        'original_mode': 'dicom_single_channel',
+        'original_shape': [int(image_shape[0]), int(image_shape[1])],
+        'original_channel_count': 1,
+        'converted_to_grayscale': False,
+        'single_channel_output_shape': [int(image_shape[0]), int(image_shape[1])],
+        'source_slice_index_1based': int(source_slice_index_1based),
+    }
 
 
 def _resolve_segmentation_source(sample: HeidelbergSample, segmentation_path=None, weights_path=None):
@@ -862,6 +886,182 @@ def _extract_identity_hints(metadata_values: list[dict]) -> dict:
     return hints
 
 
+def _is_volume_manifest_case(manifest_case: ManifestCase | None) -> bool:
+    return (
+        manifest_case is not None
+        and manifest_case.disc_slice_start is not None
+        and manifest_case.disc_slice_end is not None
+    )
+
+
+def _volume_slice_stem(case_id: str, source_slice_index_1based: int) -> str:
+    return f'{case_id}__volslice_{int(source_slice_index_1based):04d}'
+
+
+def _volume_slice_filename(volume_path: Path, source_slice_index_1based: int) -> str:
+    return f'{volume_path.stem}__slice_{int(source_slice_index_1based):04d}.dcm'
+
+
+def _validate_volume_disc_range(total_slices: int, disc_slice_start: int, disc_slice_end: int) -> tuple[int, int]:
+    if disc_slice_start < 1 or disc_slice_end < 1:
+        raise CoordinateExportError(
+            f'512 volume disc slice range must be 1-based and positive, got {disc_slice_start}..{disc_slice_end}.'
+        )
+    if disc_slice_start > total_slices or disc_slice_end > total_slices:
+        raise CoordinateExportError(
+            f'512 volume disc slice range {disc_slice_start}..{disc_slice_end} exceeds loaded DICOM slice count {total_slices}.'
+        )
+    return disc_slice_start - 1, disc_slice_end - 1
+
+
+def _build_xu_lingxi_volume_case(
+    *,
+    manifest_case: ManifestCase,
+    group_root: Path,
+    group_directory_map: dict | None,
+) -> tuple[XuLingxiCase, np.ndarray, list]:
+    try:
+        resolved = resolve_volume_case(
+            manifest_case,
+            group_root=group_root,
+            group_directory_map=group_directory_map,
+        )
+    except VolumeCaseResolutionError as exc:
+        raise CoordinateExportError(str(exc)) from exc
+
+    volume, _slice_thickness, _pixelspacing = load_dicom(str(resolved.dicom_path))
+    if volume.ndim != 3:
+        raise CoordinateExportError(
+            f'Expected a 3D DICOM volume for 512 workflow, got shape {tuple(volume.shape)} from {resolved.dicom_path}.'
+        )
+    total_slices = int(volume.shape[0])
+    array_slice_start, array_slice_end = _validate_volume_disc_range(
+        total_slices,
+        resolved.disc_slice_start,
+        resolved.disc_slice_end,
+    )
+    processed_stack = np.asarray(volume[array_slice_start:array_slice_end + 1], dtype=volume.dtype)
+    image_shape = (int(processed_stack.shape[1]), int(processed_stack.shape[2]))
+
+    slices = []
+    preprocessing = []
+    ordered_stems = []
+    ordered_filenames = []
+    metadata_values = []
+    if manifest_case.laterality is not None:
+        metadata_values.append({'eye_side': manifest_case.laterality})
+    for processed_order, array_slice_index_0based in enumerate(range(array_slice_start, array_slice_end + 1)):
+        source_slice_index_1based = int(array_slice_index_0based + 1)
+        slice_stem = _volume_slice_stem(manifest_case.case_id, source_slice_index_1based)
+        filename = _volume_slice_filename(resolved.dicom_path, source_slice_index_1based)
+        slices.append(
+            XuLingxiSlice(
+                stem=slice_stem,
+                filename=filename,
+                original_filename=None,
+                weicai_filename=None,
+                slice_stem=slice_stem,
+                scan_index=None,
+                case_key=manifest_case.case_id,
+                original_path=None,
+                weicai_path=None,
+                metadata_path=None,
+                metadata={},
+                metadata_present=False,
+                image_shape=image_shape,
+                source_slice_index_1based=source_slice_index_1based,
+                array_slice_index_0based=int(array_slice_index_0based),
+                processed_order=int(processed_order),
+            )
+        )
+        preprocessing.append(_volume_slice_preprocessing(resolved.dicom_path, image_shape, source_slice_index_1based))
+        ordered_stems.append(slice_stem)
+        ordered_filenames.append(filename)
+
+    case = XuLingxiCase(
+        case_id=manifest_case.case_id,
+        case_key=manifest_case.case_id,
+        patient_name=manifest_case.patient_name,
+        patient_id=manifest_case.patient_id,
+        laterality=manifest_case.laterality,
+        diagnosis=manifest_case.diagnosis,
+        stage=manifest_case.stage,
+        source_excel=manifest_case.source_excel,
+        source_excel_basename=manifest_case.source_excel_basename,
+        source_row_index=manifest_case.source_row_index,
+        input_root=resolved.group_dir,
+        originals_dir=None,
+        weicai_dir=None,
+        metadata_dir=None,
+        slices=slices,
+        image_shape=image_shape,
+        metadata_available=False,
+        ordering_mode='dicom_disc_range',
+        ordered_stems=ordered_stems,
+        ordered_filenames=ordered_filenames,
+        identity_hints=_identity_hints_from_case(metadata_values, manifest_case, manifest_case.laterality),
+        pixel_grid_consistent=True,
+        input_kind='volume_512_dicom',
+        resolved_volume_path=resolved.dicom_path,
+        disc_slice_start=resolved.disc_slice_start,
+        disc_slice_end=resolved.disc_slice_end,
+        array_slice_start=array_slice_start,
+        array_slice_end=array_slice_end,
+        source_volume_slice_count=total_slices,
+    )
+    return case, processed_stack, preprocessing
+
+
+def build_volume_stage1_slice_entries(case: XuLingxiCase) -> list[dict]:
+    slice_entries = []
+    if case.resolved_volume_path is None:
+        raise CoordinateExportError('512 volume slice entries require a resolved_volume_path.')
+    for slice_case in case.slices:
+        preprocessing_item = _volume_slice_preprocessing(
+            case.resolved_volume_path,
+            slice_case.image_shape,
+            slice_case.source_slice_index_1based,
+        )
+        slice_entries.append({
+            'stem': slice_case.slice_stem,
+            'slice_stem': slice_case.slice_stem,
+            'filename': slice_case.filename,
+            'original_filename': slice_case.original_filename,
+            'weicai_filename': slice_case.weicai_filename,
+            'case_key': slice_case.case_key,
+            'scan_index': None,
+            'scan_id': None,
+            'scan_type': 'volume_bscan',
+            'image_shape': [int(slice_case.image_shape[0]), int(slice_case.image_shape[1])],
+            'angle_deg': None,
+            'metadata_present': slice_case.metadata_present,
+            'ordering_source': 'dicom_source_slice_index',
+            'source_slice_index_1based': slice_case.source_slice_index_1based,
+            'array_slice_index_0based': slice_case.array_slice_index_0based,
+            'processed_order': slice_case.processed_order,
+            'preprocessing': preprocessing_item,
+            'structural_status': 'not_run_step2a',
+        })
+    return slice_entries
+
+
+def select_temporary_volume_review_slices(slice_entries: list[dict]) -> list[dict]:
+    if not slice_entries:
+        return []
+    indices_to_reason = {0: 'temporary_range_start', len(slice_entries) - 1: 'temporary_range_end'}
+    indices_to_reason[len(slice_entries) // 2] = 'temporary_center'
+    if len(slice_entries) >= 5:
+        indices_to_reason[len(slice_entries) // 4] = 'temporary_anchor_q1'
+        indices_to_reason[(3 * len(slice_entries)) // 4] = 'temporary_anchor_q3'
+
+    selected = []
+    for index in sorted(indices_to_reason):
+        entry = dict(slice_entries[index])
+        entry['selection_reason'] = indices_to_reason[index]
+        selected.append(entry)
+    return selected
+
+
 def _build_xu_lingxi_case(
     *,
     case_id: str,
@@ -980,6 +1180,13 @@ def _load_xu_lingxi_case(input_root=None, manifest_case: ManifestCase | None = N
         group_root_path = Path(group_root).expanduser().resolve()
         if not group_root_path.exists():
             raise CoordinateExportError(f'Group root does not exist: {group_root_path}')
+        if _is_volume_manifest_case(manifest_case):
+            case, _processed_stack, _preprocessing = _build_xu_lingxi_volume_case(
+                manifest_case=manifest_case,
+                group_root=group_root_path,
+                group_directory_map=group_directory_map,
+            )
+            return case
         patient_dir = _resolve_manifest_patient_dir(manifest_case, group_root_path, group_directory_map)
         originals_dir = patient_dir / 'originals'
         weicai_dir = patient_dir / 'weicai'

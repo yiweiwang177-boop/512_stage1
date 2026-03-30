@@ -14,6 +14,8 @@ COL_AGE = "\u5e74\u9f84"
 COL_SIGNAL_STRENGTH = "\u56fe\u50cf\u4fe1\u53f7\u5f3a\u5ea6"
 COL_AD = "\u4e2d\u592e\u524d\u623f\u6df1\u5ea6\uff08AD\uff09"
 COL_AXIAL_LENGTH = "\u773c\u8f74"
+COL_DISC_I = "disc_I"
+COL_DISC_U = "disc_U"
 
 MEANINGFUL_COLUMNS = {
     COL_PATIENT_NAME: "patient_name",
@@ -27,6 +29,8 @@ MEANINGFUL_COLUMNS = {
     "md": "md",
     "psd": "psd",
     "VFI%": "vfi",
+    COL_DISC_I: "disc_i",
+    COL_DISC_U: "disc_u",
 }
 
 FORWARD_FILL_COLUMNS = (COL_PATIENT_NAME, COL_SEX_CODE, COL_AGE)
@@ -72,6 +76,10 @@ class ManifestCase:
     source_excel: str
     source_excel_basename: str
     source_row_index: int
+    disc_i: int | None = None
+    disc_u: int | None = None
+    disc_slice_start: int | None = None
+    disc_slice_end: int | None = None
 
     def asdict(self) -> dict:
         return asdict(self)
@@ -106,6 +114,29 @@ def _coerce_number(value, field_name: str, allow_float: bool = True):
     if number.is_integer():
         return int(number)
     return number if allow_float else int(number)
+
+
+def _coerce_integer(value, field_name: str):
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool):
+        raise ExcelManifestError(f'Invalid boolean value for "{field_name}": {value}')
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value.is_integer():
+            return int(value)
+        raise ExcelManifestError(f'Invalid integer value for "{field_name}": {value!r}')
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except ValueError as exc:
+        raise ExcelManifestError(f'Invalid integer value for "{field_name}": {value!r}') from exc
+    if not number.is_integer():
+        raise ExcelManifestError(f'Invalid integer value for "{field_name}": {value!r}')
+    return int(number)
 
 
 def _normalize_laterality(value) -> str:
@@ -188,6 +219,51 @@ def _find_header_row(worksheet) -> tuple[int, dict[int, str]]:
     raise ExcelManifestError(f'Worksheet "{worksheet.title}" is missing a recognizable header row.')
 
 
+def _has_cell_value(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _parse_disc_slice_range(raw_row: dict, workbook_path: Path, row_index: int) -> dict:
+    raw_disc_i = raw_row.get(COL_DISC_I)
+    raw_disc_u = raw_row.get(COL_DISC_U)
+    has_disc_i = _has_cell_value(raw_disc_i)
+    has_disc_u = _has_cell_value(raw_disc_u)
+    if not has_disc_i and not has_disc_u:
+        return {
+            "disc_i": None,
+            "disc_u": None,
+            "disc_slice_start": None,
+            "disc_slice_end": None,
+        }
+    if has_disc_i != has_disc_u:
+        raise ExcelManifestError(
+            f'Incomplete disc slice range in {workbook_path} row {row_index}: '
+            f'both "{COL_DISC_I}" and "{COL_DISC_U}" must be populated together.'
+        )
+    try:
+        disc_i = _coerce_integer(raw_disc_i, COL_DISC_I)
+    except ExcelManifestError as exc:
+        raise ExcelManifestError(
+            f'Invalid "{COL_DISC_I}" value in {workbook_path} row {row_index}: {raw_disc_i!r}'
+        ) from exc
+    try:
+        disc_u = _coerce_integer(raw_disc_u, COL_DISC_U)
+    except ExcelManifestError as exc:
+        raise ExcelManifestError(
+            f'Invalid "{COL_DISC_U}" value in {workbook_path} row {row_index}: {raw_disc_u!r}'
+        ) from exc
+    return {
+        "disc_i": disc_i,
+        "disc_u": disc_u,
+        "disc_slice_start": min(disc_i, disc_u),
+        "disc_slice_end": max(disc_i, disc_u),
+    }
+
+
 def _extract_sheet_rows(workbook_path: Path) -> list[dict]:
     workbook = load_workbook(workbook_path, data_only=True, read_only=True)
     rows = []
@@ -215,6 +291,7 @@ def _extract_sheet_rows(workbook_path: Path) -> list[dict]:
                         f"Excel row is missing required patient name after forward-fill: {workbook_path} row {row_index}"
                     )
                 diagnosis, stage, group_key, basename = parse_excel_group(workbook_path)
+                disc_range = _parse_disc_slice_range(raw_row, workbook_path, row_index)
                 manifest_row = {
                     "patient_name": patient_name,
                     "patient_id": patient_name,
@@ -235,6 +312,7 @@ def _extract_sheet_rows(workbook_path: Path) -> list[dict]:
                     "source_excel": str(workbook_path),
                     "source_excel_basename": basename,
                     "source_row_index": row_index,
+                    **disc_range,
                 }
                 rows.append(manifest_row)
     finally:

@@ -89,7 +89,7 @@ def rotate_to_standard_orientation(array: np.ndarray, axial_direction: str, orie
     return array
 
 def load_dicom(path):
-    ds = pydicom.read_file(path)
+    ds = pydicom.dcmread(path)
     image = ds.pixel_array
     slicethickness = None
     pixelspacing = None
