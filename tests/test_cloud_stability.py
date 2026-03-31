@@ -62,10 +62,46 @@ class CloudStabilityTests(unittest.TestCase):
                 'preprocessing': preprocessing_item,
                 'bmo_2d_px': {'left': [1, 2], 'right': [6, 2]},
                 'ilm_2d_px': ilm,
-                'bmo_3d_native_index': None,
-                'ilm_3d_native_index': [],
-                'bmo_3d_native_physical': None,
-                'ilm_3d_native_physical': None,
+                'bmo_3d_native_index': {
+                    'left': {
+                        'in_slice_lateral_px': 1,
+                        'in_slice_depth_px': 2,
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    },
+                    'right': {
+                        'in_slice_lateral_px': 6,
+                        'in_slice_depth_px': 2,
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    },
+                },
+                'ilm_3d_native_index': [
+                    {
+                        'in_slice_lateral_px': point[0],
+                        'in_slice_depth_px': point[1],
+                        'inter_slice_index_0based': int(slice_case.array_slice_index_0based),
+                    }
+                    for point in ilm
+                ],
+                'bmo_3d_native_physical': {
+                    'left': {
+                        'in_slice_lateral_mm': 0.03,
+                        'in_slice_depth_mm': 0.02,
+                        'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                    },
+                    'right': {
+                        'in_slice_lateral_mm': 0.18,
+                        'in_slice_depth_mm': 0.02,
+                        'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                    },
+                },
+                'ilm_3d_native_physical': [
+                    {
+                        'in_slice_lateral_mm': 0.03 * point[0],
+                        'in_slice_depth_mm': 0.01 * point[1],
+                        'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                    }
+                    for point in ilm
+                ],
             }
 
         runtime_info = {
@@ -96,6 +132,7 @@ class CloudStabilityTests(unittest.TestCase):
         stage1_root = Path(case_entry['stage1_root'])
         self.assertTrue((stage1_root / 'stage1_results.json').exists())
         self.assertTrue((stage1_root / 'volume_geometry_ready.json').exists())
+        self.assertTrue((stage1_root / 'volume_geometry_aligned.json').exists())
         self.assertFalse((stage1_root / 'review_bundle').exists())
 
         stage1_results = json.loads((stage1_root / 'stage1_results.json').read_text(encoding='utf-8'))

@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 
+from oct_onh import volume_alignment
 from oct_onh import volume_geometry as volume_pipeline
 from oct_onh.excel_manifest import ManifestCase
 from oct_onh.workflow_contract import (
@@ -26,7 +27,14 @@ from oct_onh.workflow_contract import (
 
 def _required_stage1_artifacts(stage1_root: Path) -> list[Path]:
     paths = stage1_layout(stage1_root)
-    return [paths['stage1_results'], paths['volume_geometry_ready']]
+    return [
+        paths['stage1_results'],
+        paths['volume_geometry_ready'],
+        paths['volume_geometry_aligned'],
+        paths['volume_geometry_qc_top'],
+        paths['volume_geometry_qc_oblique'],
+        paths['volume_geometry_qc_side'],
+    ]
 
 
 def _normalize_manifest_case(manifest_case) -> ManifestCase | None:
@@ -92,6 +100,7 @@ def run_stage1(
             'stage1_root': str(stage1_root_path),
             'stage1_results_path': str(paths['stage1_results']),
             'volume_geometry_ready_path': str(paths['volume_geometry_ready']),
+            'volume_geometry_aligned_path': str(paths['volume_geometry_aligned']),
             'status_path': str(paths['status']),
             'failure_path': str(paths['failure']),
             'skipped': True,
@@ -162,10 +171,18 @@ def run_stage1(
             'geometry_assembly_seconds': timings['geometry_assembly_seconds'],
         }
 
-        write_start = volume_pipeline.time.perf_counter()
         write_json(paths['volume_geometry_ready'], geometry_artifact, compact=False)
-        geometry_artifact['timings']['artifact_writing_seconds'] = volume_pipeline.time.perf_counter() - write_start
-        write_json(paths['volume_geometry_ready'], geometry_artifact, compact=False)
+        alignment_start = volume_pipeline.time.perf_counter()
+        aligned_artifact = volume_alignment.derive_aligned_geometry_artifact(
+            ready_artifact_path=paths['volume_geometry_ready'],
+            aligned_artifact_path=paths['volume_geometry_aligned'],
+            qc_paths={
+                'top': paths['volume_geometry_qc_top'],
+                'oblique': paths['volume_geometry_qc_oblique'],
+                'side': paths['volume_geometry_qc_side'],
+            },
+        )
+        alignment_seconds = volume_pipeline.time.perf_counter() - alignment_start
 
         image_height, image_width = case.image_shape
         x_center, y_center = _center_coordinates(case.image_shape)
@@ -213,10 +230,18 @@ def run_stage1(
             'physical_3d_status': geometry_artifact['physical_3d_status'],
             'artifacts': {
                 'volume_geometry_ready': relative_path(stage1_root_path, paths['volume_geometry_ready']),
+                'volume_geometry_aligned': relative_path(stage1_root_path, paths['volume_geometry_aligned']),
+                'volume_geometry_qc_top': relative_path(stage1_root_path, paths['volume_geometry_qc_top']),
+                'volume_geometry_qc_oblique': relative_path(stage1_root_path, paths['volume_geometry_qc_oblique']),
+                'volume_geometry_qc_side': relative_path(stage1_root_path, paths['volume_geometry_qc_side']),
                 'status': relative_path(stage1_root_path, paths['status']),
             },
-            'timings': geometry_artifact['timings'],
+            'timings': {
+                **geometry_artifact['timings'],
+                'alignment_seconds': alignment_seconds,
+            },
             'inference_runtime': geometry_artifact['inference_runtime'],
+            'render_space': aligned_artifact['render_space'],
             'slices': _build_stage1_slice_summaries(slice_results),
             'provenance': {
                 'group_root': str(Path(group_root).expanduser().resolve()),
@@ -242,6 +267,7 @@ def run_stage1(
             'stage1_root': str(stage1_root_path),
             'stage1_results_path': str(paths['stage1_results']),
             'volume_geometry_ready_path': str(paths['volume_geometry_ready']),
+            'volume_geometry_aligned_path': str(paths['volume_geometry_aligned']),
             'status_path': str(paths['status']),
             'failure_path': str(paths['failure']),
             'resolved_volume_path': str(case.resolved_volume_path),

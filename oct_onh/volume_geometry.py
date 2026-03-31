@@ -471,6 +471,11 @@ def load_volume_geometry_bundle(
 def _volume_coordinate_system() -> dict:
     return {
         'name': 'scanner_native_volume_axes',
+        'source_of_truth_axis_names': {
+            'axis_0': 'in_slice_lateral',
+            'axis_1': 'in_slice_depth',
+            'axis_2': 'inter_slice',
+        },
         'axis_order': ['in_slice_lateral', 'in_slice_depth', 'inter_slice'],
         'axis_definition': {
             'in_slice_lateral': {
@@ -494,6 +499,16 @@ def _volume_coordinate_system() -> dict:
                 'physical_field': 'inter_slice_mm',
                 'physical_units': 'mm',
             },
+        },
+        'coordinate_spaces': {
+            'source_2d_coordinates': 'Per-slice source-of-truth coordinates remain in bmo_2d_px and ilm_2d_px.',
+            'native_index_coordinates': (
+                '3D native index coordinates use the scanner-native axis order '
+                '[in_slice_lateral, in_slice_depth, inter_slice].'
+            ),
+            'native_physical_coordinates': (
+                '3D native physical coordinates are emitted only when verified in-slice and inter-slice spacing is available.'
+            ),
         },
         'intended_future_use': 'Later code may derive an anatomical frame, but this artifact remains scanner-native.',
     }

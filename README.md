@@ -8,6 +8,8 @@ Excel manifest with `disc_I` / `disc_U`
 -> run nnUNet inference
 -> retain only BMO + ILM geometry
 -> write `volume_geometry_ready.json`
+-> derive `volume_geometry_aligned.json`
+-> write three QC views (`top`, `oblique`, `side`)
 -> stop
 
 The repository no longer exposes the legacy 12-radial runtime path, manual review bundle generation, Labelme review flow, or Stage2 propagation path.
@@ -28,6 +30,10 @@ The repository no longer exposes the legacy 12-radial runtime path, manual revie
 
 - `runs/stage1/{case_id}/stage1_results.json`
 - `runs/stage1/{case_id}/volume_geometry_ready.json`
+- `runs/stage1/{case_id}/volume_geometry_aligned.json`
+- `runs/stage1/{case_id}/volume_geometry_qc_top.png`
+- `runs/stage1/{case_id}/volume_geometry_qc_oblique.png`
+- `runs/stage1/{case_id}/volume_geometry_qc_side.png`
 - `runs/stage1_batch_manifest.json`
 
 ## Copyright notice

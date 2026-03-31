@@ -4,9 +4,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-STAGE1_SCHEMA_VERSION = 3
+STAGE1_SCHEMA_VERSION = 4
 STATUS_SCHEMA_VERSION = 1
-BATCH_MANIFEST_SCHEMA_VERSION = 2
+BATCH_MANIFEST_SCHEMA_VERSION = 3
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_ROOT = REPO_ROOT / 'data'
@@ -109,6 +109,10 @@ def stage1_layout(stage1_root: Path) -> dict:
         'root': root,
         'stage1_results': root / 'stage1_results.json',
         'volume_geometry_ready': root / 'volume_geometry_ready.json',
+        'volume_geometry_aligned': root / 'volume_geometry_aligned.json',
+        'volume_geometry_qc_top': root / 'volume_geometry_qc_top.png',
+        'volume_geometry_qc_oblique': root / 'volume_geometry_qc_oblique.png',
+        'volume_geometry_qc_side': root / 'volume_geometry_qc_side.png',
         'status': root / 'status.json',
         'failure': root / 'failure.json',
     }

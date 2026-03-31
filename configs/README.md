@@ -28,5 +28,5 @@ Current 512-only workflow contract:
 
 Current outputs:
 
-- `${OCT_OUTPUT_ROOT}/stage1/{case_id}` with `stage1_results.json` and `volume_geometry_ready.json`
+- `${OCT_OUTPUT_ROOT}/stage1/{case_id}` with `stage1_results.json`, `volume_geometry_ready.json`, `volume_geometry_aligned.json`, and three QC PNGs
 - `${OCT_OUTPUT_ROOT}/stage1_batch_manifest.json`

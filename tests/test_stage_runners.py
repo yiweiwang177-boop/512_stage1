@@ -83,6 +83,10 @@ class StageRunnerTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertTrue((cli_stage1_root / 'stage1_results.json').exists())
         self.assertTrue((cli_stage1_root / 'volume_geometry_ready.json').exists())
+        self.assertTrue((cli_stage1_root / 'volume_geometry_aligned.json').exists())
+        self.assertTrue((cli_stage1_root / 'volume_geometry_qc_top.png').exists())
+        self.assertTrue((cli_stage1_root / 'volume_geometry_qc_oblique.png').exists())
+        self.assertTrue((cli_stage1_root / 'volume_geometry_qc_side.png').exists())
 
     def test_root_wrapper_help_smoke(self):
         buffer = io.StringIO()
@@ -171,8 +175,26 @@ class StageRunnerTests(unittest.TestCase):
                 }
                 for point in ilm
             ],
-            'bmo_3d_native_physical': None,
-            'ilm_3d_native_physical': None,
+            'bmo_3d_native_physical': {
+                'left': {
+                    'in_slice_lateral_mm': 0.03,
+                    'in_slice_depth_mm': 0.02,
+                    'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                },
+                'right': {
+                    'in_slice_lateral_mm': 0.18,
+                    'in_slice_depth_mm': 0.02,
+                    'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                },
+            },
+            'ilm_3d_native_physical': [
+                {
+                    'in_slice_lateral_mm': 0.03 * point[0],
+                    'in_slice_depth_mm': 0.01 * point[1],
+                    'inter_slice_mm': 0.2 * int(slice_case.array_slice_index_0based),
+                }
+                for point in ilm
+            ],
         }
 
     @staticmethod

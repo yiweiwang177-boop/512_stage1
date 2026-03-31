@@ -44,6 +44,7 @@ def _stage1_manifest_entry(result: dict, manifest_case, stage1_root: str) -> dic
         'stage_root': stage1_root,
         'stage1_results_path': result['stage1_results_path'],
         'volume_geometry_ready_path': result['volume_geometry_ready_path'],
+        'volume_geometry_aligned_path': result['volume_geometry_aligned_path'],
         'error_message': None,
         'skipped': result.get('skipped', False),
     }
@@ -106,6 +107,7 @@ def run_stage1_batch(
                 'stage_root': resolved_stage1_root,
                 'stage1_results_path': None,
                 'volume_geometry_ready_path': None,
+                'volume_geometry_aligned_path': None,
                 'error_message': str(exc),
                 'skipped': False,
             })

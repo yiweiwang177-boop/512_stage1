@@ -22,6 +22,7 @@ class BatchRunnerTests(unittest.TestCase):
                      'case_key': good_case.case_id,
                      'stage1_results_path': 'C:/tmp/stage1_results.json',
                      'volume_geometry_ready_path': 'C:/tmp/volume_geometry_ready.json',
+                     'volume_geometry_aligned_path': 'C:/tmp/volume_geometry_aligned.json',
                      'skipped': False,
                  },
                  RuntimeError('synthetic stage1 failure'),
@@ -35,6 +36,7 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(statuses[bad_case.case_id], 'failed')
         completed = next(item for item in manifest['cases'] if item['case_id'] == good_case.case_id)
         self.assertEqual(completed['volume_geometry_ready_path'], 'C:/tmp/volume_geometry_ready.json')
+        self.assertEqual(completed['volume_geometry_aligned_path'], 'C:/tmp/volume_geometry_aligned.json')
         self.assertNotIn('manual_review_pending', completed)
         self.assertNotIn('stage2_root', completed)
 
@@ -61,6 +63,7 @@ class BatchRunnerTests(unittest.TestCase):
                      'case_key': 'CaseA',
                      'stage1_results_path': 'C:/tmp/a_stage1.json',
                      'volume_geometry_ready_path': 'C:/tmp/a_geometry.json',
+                     'volume_geometry_aligned_path': 'C:/tmp/a_geometry_aligned.json',
                      'skipped': False,
                  },
                  {
@@ -68,6 +71,7 @@ class BatchRunnerTests(unittest.TestCase):
                      'case_key': 'CaseB',
                      'stage1_results_path': 'C:/tmp/b_stage1.json',
                      'volume_geometry_ready_path': 'C:/tmp/b_geometry.json',
+                     'volume_geometry_aligned_path': 'C:/tmp/b_geometry_aligned.json',
                      'skipped': False,
                  },
              ]) as run_stage1_mock:
