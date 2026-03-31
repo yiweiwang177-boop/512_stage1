@@ -5,7 +5,6 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
-from PIL import Image
 from pydicom.dataset import Dataset, FileDataset
 from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
 
@@ -97,10 +96,10 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
                 ],
             }
 
-        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
-             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=stage1_root / 'weights'), \
-             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', side_effect=fake_run_inference), \
-             mock.patch('oct_onh.export_coordinates._extract_volume_geometry_slice', side_effect=fake_extract_volume_geometry_slice):
+        with mock.patch('oct_onh.volume_geometry.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.volume_geometry._resolve_workflow_weights_path', return_value=stage1_root / 'weights'), \
+             mock.patch('oct_onh.volume_geometry._run_inference_on_image_stack', side_effect=fake_run_inference), \
+             mock.patch('oct_onh.volume_geometry._extract_volume_geometry_slice', side_effect=fake_extract_volume_geometry_slice):
             result = run_stage1(
                 manifest_case=self._manifest_case(),
                 group_root=root,
@@ -108,11 +107,12 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
             )
 
         self.assertEqual(result['input_kind'], 'volume_512_dicom')
-        self.assertIsNone(result['review_bundle_dir'])
+        self.assertNotIn('review_bundle_dir', result)
         payload = json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))
         geometry = json.loads(Path(result['volume_geometry_ready_path']).read_text(encoding='utf-8'))
         self.assertEqual(payload['workflow_mode'], '512_direct_geometry')
         self.assertEqual(payload['input_kind'], 'volume_512_dicom')
+        self.assertEqual(payload['source'], 'nnunet_volume_geometry_inference')
         self.assertEqual(payload['artifacts']['volume_geometry_ready'], 'volume_geometry_ready.json')
         self.assertEqual(payload['resolved_volume_filename'], right_eye.name)
         self.assertEqual(payload['disc_slice_start'], 2)
@@ -120,11 +120,11 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         self.assertEqual(payload['array_slice_start'], 1)
         self.assertEqual(payload['array_slice_end'], 7)
         self.assertEqual(payload['slice_count'], 7)
+        self.assertEqual(payload['slice_stems'][0], 'PACG_early__Alice__R__volslice_0002')
         self.assertEqual(payload['slices'][0]['source_slice_index_1based'], 2)
         self.assertEqual(payload['slices'][0]['array_slice_index_0based'], 1)
         self.assertEqual(payload['slices'][0]['processed_order'], 0)
-        self.assertIsNone(payload['artifacts']['review_bundle_dir'])
-        self.assertIsNone(payload['artifacts']['qc_selection'])
+        self.assertNotIn('review_bundle_dir', payload['artifacts'])
         self.assertEqual(geometry['artifact_kind'], 'volume_geometry_ready')
         self.assertEqual(geometry['coordinate_system']['axis_order'], ['in_slice_lateral', 'in_slice_depth', 'inter_slice'])
         self.assertIn('raw_dicom_geometry', geometry['spacing_metadata'])
@@ -139,7 +139,6 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         self.assertIn('ilm_2d_px', first_slice)
         self.assertIn('bmo_3d_native_index', first_slice)
         self.assertIn('ilm_3d_native_index', first_slice)
-        self.assertNotIn('rnfl_top', first_slice)
         self.assertIsNotNone(first_slice['bmo_3d_native_physical'])
 
     def test_stage1_volume_defers_physical_points_without_verified_inter_slice_spacing(self):
@@ -206,15 +205,15 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
                 'ilm_3d_native_physical': None,
             }
 
-        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
-             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=root / 'weights'), \
-             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', side_effect=fake_run_inference), \
-             mock.patch('oct_onh.export_coordinates._extract_volume_geometry_slice', side_effect=fake_extract_volume_geometry_slice):
-                result = run_stage1(
-                    manifest_case=self._manifest_case(),
-                    group_root=root,
-                    stage1_root=root / 'stage1_missing_spacing',
-                )
+        with mock.patch('oct_onh.volume_geometry.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.volume_geometry._resolve_workflow_weights_path', return_value=root / 'weights'), \
+             mock.patch('oct_onh.volume_geometry._run_inference_on_image_stack', side_effect=fake_run_inference), \
+             mock.patch('oct_onh.volume_geometry._extract_volume_geometry_slice', side_effect=fake_extract_volume_geometry_slice):
+            result = run_stage1(
+                manifest_case=self._manifest_case(),
+                group_root=root,
+                stage1_root=root / 'stage1_missing_spacing',
+            )
 
         geometry = json.loads(Path(result['volume_geometry_ready_path']).read_text(encoding='utf-8'))
         self.assertEqual(geometry['physical_3d_status'], 'deferred_unverified_inter_slice_spacing')
@@ -236,40 +235,14 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
                 stage1_root=root / 'stage1_bad_range',
             )
 
-    def test_stage1_legacy_radial_path_still_runs(self):
+    def test_stage1_rejects_manifest_rows_without_disc_range(self):
         root = self._tmp_root()
-        case_root = root / 'CaseAlpha'
-        input_root = case_root / 'input'
-        originals_dir = input_root / 'originals'
-        weicai_dir = input_root / 'weicai'
-        originals_dir.mkdir(parents=True, exist_ok=True)
-        weicai_dir.mkdir(parents=True, exist_ok=True)
-        for index in range(1, 13):
-            stem = f'CaseAlpha_M_OD_slice{index}'
-            Image.fromarray(np.full((24, 32), 100, dtype=np.uint8)).save(originals_dir / f'{stem}.jpg')
-            Image.fromarray(np.full((24, 32, 3), 0, dtype=np.uint8)).save(weicai_dir / f'{stem}.png')
-        segmentation = np.zeros((12, 24, 32), dtype=np.uint8)
-        segmentation[:, 4:9, 2:30] = 1
-        segmentation[:, 10, :] = 2
-        segmentation[:, 10, 8:24] = 0
-
-        with mock.patch('oct_onh.export_coordinates.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
-             mock.patch('oct_onh.export_coordinates._resolve_workflow_weights_path', return_value=case_root / 'weights'), \
-             mock.patch('oct_onh.export_coordinates._run_inference_on_image_stack', return_value=segmentation), \
-             mock.patch('oct_onh.export_coordinates._slice_scan_index_from_filename', side_effect=lambda path: int(path.stem.split('slice')[-1])), \
-             mock.patch('oct_onh.export_coordinates._slice_case_key_from_filename', return_value='CaseAlpha_M_OD'):
-            result = run_stage1(
-                input_root=case_root,
-                stage1_root=case_root / 'artifacts' / 'stage1',
-                nnunet_results_root=case_root / 'nnUNet_results',
+        with self.assertRaisesRegex(Exception, 'requires both disc_I and disc_U'):
+            run_stage1(
+                manifest_case=self._manifest_case(disc_i=None, disc_u=None, disc_slice_start=None, disc_slice_end=None),
+                group_root=root,
+                stage1_root=root / 'stage1_missing_disc_range',
             )
-
-        payload = json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))
-        self.assertEqual(payload['source'], 'nnunet_inference')
-        self.assertNotIn('workflow_mode', payload)
-        self.assertEqual(payload['slice_count'], 12)
-        self.assertTrue(Path(result['review_bundle_dir']).exists())
-        self.assertTrue(Path(result['qc_selection_path']).exists())
 
     @staticmethod
     def _manifest_case(**overrides) -> ManifestCase:

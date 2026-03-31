@@ -83,7 +83,6 @@ CMD=(
   "--group-root" "${OCT_DATA_ROOT}"
   "--nnunet-results-root" "${OCT_WEIGHTS_ROOT}"
   "--stage1-root-template" "${OUTPUT_ROOT}/stage1/{case_id}"
-  "--stage2-root-template" "${OUTPUT_ROOT}/stage2/{case_id}"
 )
 
 if [[ -n "${CONFIG_PATH}" ]]; then

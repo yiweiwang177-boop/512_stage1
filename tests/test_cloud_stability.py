@@ -8,7 +8,8 @@ from unittest import mock
 
 import numpy as np
 from openpyxl import Workbook
-from PIL import Image
+from pydicom.dataset import Dataset, FileDataset
+from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
 
 import run_stage1
 import run_stage1_batch
@@ -18,115 +19,144 @@ from oct_onh.excel_manifest import ExcelManifestError, load_excel_manifest
 
 class CloudStabilityTests(unittest.TestCase):
     def test_unknown_excel_basename_fails_fast_with_supported_groups(self):
-        excel_path = self._tmp_dir() / "UNKNOWN_GROUP.xlsx"
-        self._write_excel(excel_path, [["CaseAlpha", "od", 0, 55]])
+        excel_path = self._tmp_dir() / 'UNKNOWN_GROUP.xlsx'
+        self._write_excel(excel_path, [['CaseAlpha', 'od', 2, 8]])
 
-        with self.assertRaisesRegex(ExcelManifestError, "supported_groups"):
+        with self.assertRaisesRegex(ExcelManifestError, 'supported_groups'):
             load_excel_manifest(excel_files=[str(excel_path)])
 
-        with self.assertRaisesRegex(ExcelManifestError, "UNKNOWN_GROUP"):
+        with self.assertRaisesRegex(ExcelManifestError, 'UNKNOWN_GROUP'):
             load_excel_manifest(excel_files=[str(excel_path)])
 
     def test_stage1_help_does_not_expose_group_directory_map(self):
         stage1_buffer = io.StringIO()
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(stage1_buffer):
-            run_stage1.main(["--help"])
-        self.assertNotIn("--group-directory-map", stage1_buffer.getvalue())
+            run_stage1.main(['--help'])
+        self.assertNotIn('--group-directory-map', stage1_buffer.getvalue())
 
         batch_buffer = io.StringIO()
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(batch_buffer):
-            run_stage1_batch.stage1_batch_main(["--help"])
-        self.assertNotIn("--group-directory-map", batch_buffer.getvalue())
+            run_stage1_batch.stage1_batch_main(['--help'])
+        self.assertNotIn('--group-directory-map', batch_buffer.getvalue())
 
-    def test_stage1_smoke_without_group_directory_map_writes_required_artifacts(self):
+    def test_stage1_batch_smoke_writes_required_volume_artifacts(self):
         root = self._tmp_dir()
-        excel_path = root / "PACG_late.xlsx"
-        self._write_excel(excel_path, [["CaseAlpha", "od", 0, 55]])
-        patient_dir = root / "data" / "PACG_late" / "CaseAlpha"
-        originals_dir = patient_dir / "originals"
-        weicai_dir = patient_dir / "weicai"
-        originals_dir.mkdir(parents=True, exist_ok=True)
-        weicai_dir.mkdir(parents=True, exist_ok=True)
+        excel_path = root / 'PACG_late.xlsx'
+        self._write_excel(excel_path, [['CaseAlpha', 'od', 2, 8]])
+        group_dir = root / 'data' / 'PACG_late'
+        group_dir.mkdir(parents=True, exist_ok=True)
+        dicom_path = group_dir / 'CaseAlpha_OD_volume_001.dcm'
+        self._write_dicom_volume(dicom_path, np.arange(10 * 6 * 8, dtype=np.uint8).reshape(10, 6, 8))
 
-        for index in range(1, 13):
-            stem = f"CaseAlpha_OD_OCT图_{index}"
-            Image.fromarray(np.full((24, 32, 3), 32 + index, dtype=np.uint8)).save(originals_dir / f"{stem}.jpg")
-            Image.fromarray(np.full((24, 32, 3), 64 + index, dtype=np.uint8)).save(weicai_dir / f"{stem}.png")
+        segmentation = np.zeros((7, 6, 8), dtype=np.uint8)
 
-        segmentation = np.zeros((12, 24, 32), dtype=np.uint8)
-
-        def fake_structural_slice(slice_case, mask_2d, original_image, scan_index):
+        def fake_extract_volume_geometry_slice(*, slice_case, preprocessing_item, mask_2d, original_image, spacing_metadata):
+            ilm = [[1, 1], [2, 1]]
             return {
-                "stem": slice_case.slice_stem,
-                "slice_stem": slice_case.slice_stem,
-                "filename": slice_case.filename,
-                "case_key": slice_case.case_key,
-                "scan_index": slice_case.scan_index,
-                "scan_id": f"OCT-0_{scan_index}",
-                "scan_type": "radial",
-                "image_shape": list(slice_case.image_shape),
-                "ilm": [[0, 1], [1, 1]],
-                "rnfl_top": [[0, 1], [1, 1]],
-                "rnfl_bottom": [[0, 2], [1, 2], [2, 2]],
-                "bmo_endpoints": {"left": [0, 2], "right": [2, 2]},
-                "bmo_source": "segmentation",
-                "left_endpoint_auto": [0, 2],
-                "right_endpoint_auto": [2, 2],
-                "auto_confidence_flag": "high",
-                "auto_confidence_score": 0.95,
-                "auto_confidence_reason": "ok",
-                "endpoint_diagnostics": {"scan_index": scan_index},
+                'slice_stem': slice_case.slice_stem,
+                'filename': slice_case.filename,
+                'source_slice_index_1based': int(slice_case.source_slice_index_1based),
+                'array_slice_index_0based': int(slice_case.array_slice_index_0based),
+                'processed_order': int(slice_case.processed_order),
+                'image_shape': [int(slice_case.image_shape[0]), int(slice_case.image_shape[1])],
+                'preprocessing': preprocessing_item,
+                'bmo_2d_px': {'left': [1, 2], 'right': [6, 2]},
+                'ilm_2d_px': ilm,
+                'bmo_3d_native_index': None,
+                'ilm_3d_native_index': [],
+                'bmo_3d_native_physical': None,
+                'ilm_3d_native_physical': None,
             }
 
-        with mock.patch("oct_onh.export_coordinates.verify_workflow_dependencies", return_value={"torch": True, "nnunetv2": True}), \
-             mock.patch("oct_onh.export_coordinates._resolve_workflow_weights_path", return_value=root / "weights" / "model" / "nnUNet_plans"), \
-             mock.patch("oct_onh.export_coordinates._prepare_inference_image_stack", return_value=([np.zeros((24, 32), dtype=np.uint8)] * 12, [{"normalized": True}] * 12)), \
-             mock.patch("oct_onh.export_coordinates._run_inference_on_image_stack", return_value=segmentation), \
-             mock.patch("oct_onh.export_coordinates._extract_workflow_structural_slice", side_effect=fake_structural_slice), \
-             mock.patch("oct_onh.export_coordinates._render_qc_image", return_value=None):
+        runtime_info = {
+            'torch_cuda_is_available': False,
+            'torch_version_cuda': None,
+            'requested_device': 'cpu',
+            'model_device': 'cpu',
+            'input_container_type': 'numpy.ndarray',
+            'input_tensor_device': 'nnunet_internal_transfer',
+            'input_tensor_device_note': 'test',
+            'gpu_name': None,
+            'forward_seconds': 0.01,
+        }
+
+        with mock.patch('oct_onh.volume_geometry.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
+             mock.patch('oct_onh.volume_geometry._resolve_workflow_weights_path', return_value=root / 'weights' / 'model' / 'nnUNet_plans'), \
+             mock.patch('oct_onh.volume_geometry._run_inference_on_image_stack', return_value=(segmentation, runtime_info)), \
+             mock.patch('oct_onh.volume_geometry._extract_volume_geometry_slice', side_effect=fake_extract_volume_geometry_slice):
             result = execute_stage1_batch(
                 excel_files=[str(excel_path)],
-                group_root=str(root / "data"),
-                nnunet_results_root=str(root / "weights"),
-                stage1_root_template=str(root / "runs" / "stage1" / "{case_id}"),
-                stage2_root_template=str(root / "runs" / "stage2" / "{case_id}"),
+                group_root=str(root / 'data'),
+                nnunet_results_root=str(root / 'weights'),
+                stage1_root_template=str(root / 'runs' / 'stage1' / '{case_id}'),
             )
 
-        self.assertEqual(result["failure_count"], 0)
-        case_entry = result["cases"][0]
-        stage1_root = Path(case_entry["stage1_root"])
-        self.assertTrue((stage1_root / "stage1_results.json").exists())
-        self.assertTrue((stage1_root / "review_bundle").exists())
-        self.assertTrue((stage1_root / "low_conf_summary.json").exists())
+        self.assertEqual(result['failure_count'], 0)
+        case_entry = result['cases'][0]
+        stage1_root = Path(case_entry['stage1_root'])
+        self.assertTrue((stage1_root / 'stage1_results.json').exists())
+        self.assertTrue((stage1_root / 'volume_geometry_ready.json').exists())
+        self.assertFalse((stage1_root / 'review_bundle').exists())
 
-        stage1_results = json.loads((stage1_root / "stage1_results.json").read_text(encoding="utf-8"))
-        self.assertEqual(stage1_results["case_id"], "PACG_late__CaseAlpha__R")
-        self.assertEqual(stage1_results["laterality"], "R")
-        self.assertEqual(stage1_results["diagnosis"], "PACG")
-        self.assertEqual(stage1_results["stage"], "late")
+        stage1_results = json.loads((stage1_root / 'stage1_results.json').read_text(encoding='utf-8'))
+        self.assertEqual(stage1_results['case_id'], 'PACG_late__CaseAlpha__R')
+        self.assertEqual(stage1_results['laterality'], 'R')
+        self.assertEqual(stage1_results['diagnosis'], 'PACG')
+        self.assertEqual(stage1_results['stage'], 'late')
+        self.assertNotIn('manual_review_pending', case_entry)
 
     @staticmethod
     def _write_excel(path: Path, data_rows: list[list]):
         workbook = Workbook()
         worksheet = workbook.active
-        worksheet.title = "Sheet1"
-        worksheet.append(["姓名", "眼别", "男0/女1", "年龄"])
+        worksheet.title = 'Sheet1'
+        worksheet.append(['姓名', '眼别', 'disc_I', 'disc_U'])
         for row in data_rows:
             worksheet.append(row)
         workbook.save(path)
 
     @staticmethod
+    def _write_dicom_volume(path: Path, volume: np.ndarray):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file_meta = Dataset()
+        file_meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
+        file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        file_meta.ImplementationClassUID = generate_uid()
+
+        ds = FileDataset(str(path), {}, file_meta=file_meta, preamble=b'\0' * 128)
+        ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
+        ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
+        ds.Modality = 'OT'
+        ds.SamplesPerPixel = 1
+        ds.PhotometricInterpretation = 'MONOCHROME2'
+        ds.Rows = int(volume.shape[1])
+        ds.Columns = int(volume.shape[2])
+        ds.NumberOfFrames = int(volume.shape[0])
+        ds.PixelSpacing = ['0.01', '0.03']
+        ds.SliceThickness = '0.40'
+        ds.SpacingBetweenSlices = '0.20'
+        ds.BitsAllocated = 8
+        ds.BitsStored = 8
+        ds.HighBit = 7
+        ds.PixelRepresentation = 0
+        ds.PixelData = volume.tobytes()
+        ds.is_little_endian = True
+        ds.is_implicit_VR = False
+        ds.save_as(str(path), write_like_original=False)
+
+    @staticmethod
     def _tmp_root():
-        path = Path.cwd() / "cache" / "tmp"
+        path = Path.cwd() / 'cache' / 'tmp'
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     @classmethod
     def _tmp_dir(cls):
-        path = cls._tmp_root() / "cloud_stability_tests" / uuid.uuid4().hex
+        path = cls._tmp_root() / 'cloud_stability_tests' / uuid.uuid4().hex
         path.mkdir(parents=True, exist_ok=True)
         return path
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

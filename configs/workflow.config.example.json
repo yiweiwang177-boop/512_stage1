@@ -4,7 +4,6 @@
   "group_root": "data",
   "nnunet_results_root": "weights",
   "stage1_root_template": "runs/stage1/{case_id}",
-  "stage2_root_template": "runs/stage2/{case_id}",
-  "review_bundle_dir_template": "runs/stage1/{case_id}/review_bundle",
+  "max_cases": null,
   "force": false
 }
