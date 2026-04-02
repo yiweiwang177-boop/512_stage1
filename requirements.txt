@@ -1,6 +1,7 @@
 nnunetv2==2.3.1
 numpy<2
 opencv-python-headless<4.13
+pydicom<4
 torch==2.0.1
 matplotlib==3.7.1
 openpyxl==3.1.5

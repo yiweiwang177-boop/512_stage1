@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 
+from oct_onh import onh3d_case_export
 from oct_onh import volume_alignment
 from oct_onh import volume_geometry as volume_pipeline
 from oct_onh.excel_manifest import ManifestCase
@@ -13,6 +14,7 @@ from oct_onh.workflow_contract import (
     is_stage_complete,
     load_json_config,
     now_timestamp,
+    read_json,
     read_status,
     relative_path,
     resolve_data_root,
@@ -31,6 +33,7 @@ def _required_stage1_artifacts(stage1_root: Path) -> list[Path]:
         paths['stage1_results'],
         paths['volume_geometry_ready'],
         paths['volume_geometry_aligned'],
+        paths['onh3d_case'],
         paths['volume_geometry_qc_top'],
         paths['volume_geometry_qc_oblique'],
         paths['volume_geometry_qc_side'],
@@ -91,6 +94,7 @@ def run_stage1(
 
     if not force and is_stage_complete(paths['status'], _required_stage1_artifacts(stage1_root_path)):
         status_payload = read_status(paths['status']) or {}
+        stage1_results_payload = read_json(paths['stage1_results']) if paths['stage1_results'].exists() else {}
         return {
             'workflow_stage': 'stage1',
             'workflow_mode': '512_direct_geometry',
@@ -101,6 +105,9 @@ def run_stage1(
             'stage1_results_path': str(paths['stage1_results']),
             'volume_geometry_ready_path': str(paths['volume_geometry_ready']),
             'volume_geometry_aligned_path': str(paths['volume_geometry_aligned']),
+            'onh3d_case_path': str(paths['onh3d_case']),
+            'onh3d_case_export_status': stage1_results_payload.get('onh3d_case_export_status'),
+            'preferred_stage3_input_path': str(paths['onh3d_case']),
             'status_path': str(paths['status']),
             'failure_path': str(paths['failure']),
             'skipped': True,
@@ -183,6 +190,13 @@ def run_stage1(
             },
         )
         alignment_seconds = volume_pipeline.time.perf_counter() - alignment_start
+        onh3d_export_start = volume_pipeline.time.perf_counter()
+        onh3d_case_artifact = onh3d_case_export.derive_onh3d_case_artifact(
+            ready_artifact_path=paths['volume_geometry_ready'],
+            aligned_artifact_path=paths['volume_geometry_aligned'],
+            onh3d_case_path=paths['onh3d_case'],
+        )
+        onh3d_export_seconds = volume_pipeline.time.perf_counter() - onh3d_export_start
 
         image_height, image_width = case.image_shape
         x_center, y_center = _center_coordinates(case.image_shape)
@@ -228,9 +242,17 @@ def run_stage1(
             'resolved_volume_path': str(case.resolved_volume_path),
             'resolved_volume_filename': case.resolved_volume_path.name,
             'physical_3d_status': geometry_artifact['physical_3d_status'],
+            'preferred_stage3_input': {
+                'artifact_kind': 'onh3d_case',
+                'path': relative_path(stage1_root_path, paths['onh3d_case']),
+                'export_status': onh3d_case_artifact['export_status'],
+                'consumer': 'stage3',
+                'relationship': 'stage12_to_stage3_canonical_handoff',
+            },
             'artifacts': {
                 'volume_geometry_ready': relative_path(stage1_root_path, paths['volume_geometry_ready']),
                 'volume_geometry_aligned': relative_path(stage1_root_path, paths['volume_geometry_aligned']),
+                'onh3d_case': relative_path(stage1_root_path, paths['onh3d_case']),
                 'volume_geometry_qc_top': relative_path(stage1_root_path, paths['volume_geometry_qc_top']),
                 'volume_geometry_qc_oblique': relative_path(stage1_root_path, paths['volume_geometry_qc_oblique']),
                 'volume_geometry_qc_side': relative_path(stage1_root_path, paths['volume_geometry_qc_side']),
@@ -239,9 +261,11 @@ def run_stage1(
             'timings': {
                 **geometry_artifact['timings'],
                 'alignment_seconds': alignment_seconds,
+                'onh3d_case_export_seconds': onh3d_export_seconds,
             },
             'inference_runtime': geometry_artifact['inference_runtime'],
             'render_space': aligned_artifact['render_space'],
+            'onh3d_case_export_status': onh3d_case_artifact['export_status'],
             'slices': _build_stage1_slice_summaries(slice_results),
             'provenance': {
                 'group_root': str(Path(group_root).expanduser().resolve()),
@@ -268,6 +292,9 @@ def run_stage1(
             'stage1_results_path': str(paths['stage1_results']),
             'volume_geometry_ready_path': str(paths['volume_geometry_ready']),
             'volume_geometry_aligned_path': str(paths['volume_geometry_aligned']),
+            'onh3d_case_path': str(paths['onh3d_case']),
+            'onh3d_case_export_status': onh3d_case_artifact['export_status'],
+            'preferred_stage3_input_path': str(paths['onh3d_case']),
             'status_path': str(paths['status']),
             'failure_path': str(paths['failure']),
             'resolved_volume_path': str(case.resolved_volume_path),

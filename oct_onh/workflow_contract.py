@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-STAGE1_SCHEMA_VERSION = 4
+STAGE1_SCHEMA_VERSION = 5
 STATUS_SCHEMA_VERSION = 1
 BATCH_MANIFEST_SCHEMA_VERSION = 3
 
@@ -110,6 +110,7 @@ def stage1_layout(stage1_root: Path) -> dict:
         'stage1_results': root / 'stage1_results.json',
         'volume_geometry_ready': root / 'volume_geometry_ready.json',
         'volume_geometry_aligned': root / 'volume_geometry_aligned.json',
+        'onh3d_case': root / 'onh3d_case.json',
         'volume_geometry_qc_top': root / 'volume_geometry_qc_top.png',
         'volume_geometry_qc_oblique': root / 'volume_geometry_qc_oblique.png',
         'volume_geometry_qc_side': root / 'volume_geometry_qc_side.png',

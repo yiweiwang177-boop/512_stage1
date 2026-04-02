@@ -133,6 +133,7 @@ class CloudStabilityTests(unittest.TestCase):
         self.assertTrue((stage1_root / 'stage1_results.json').exists())
         self.assertTrue((stage1_root / 'volume_geometry_ready.json').exists())
         self.assertTrue((stage1_root / 'volume_geometry_aligned.json').exists())
+        self.assertTrue((stage1_root / 'onh3d_case.json').exists())
         self.assertFalse((stage1_root / 'review_bundle').exists())
 
         stage1_results = json.loads((stage1_root / 'stage1_results.json').read_text(encoding='utf-8'))

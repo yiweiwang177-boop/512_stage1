@@ -23,6 +23,11 @@ class BatchRunnerTests(unittest.TestCase):
                      'stage1_results_path': 'C:/tmp/stage1_results.json',
                      'volume_geometry_ready_path': 'C:/tmp/volume_geometry_ready.json',
                      'volume_geometry_aligned_path': 'C:/tmp/volume_geometry_aligned.json',
+                     'onh3d_case_path': 'C:/tmp/onh3d_case.json',
+                     'onh3d_case_export_status': 'complete',
+                     'preferred_stage3_input_path': 'C:/tmp/onh3d_case.json',
+                     'status_path': 'C:/tmp/status.json',
+                     'failure_path': 'C:/tmp/failure.json',
                      'skipped': False,
                  },
                  RuntimeError('synthetic stage1 failure'),
@@ -37,6 +42,11 @@ class BatchRunnerTests(unittest.TestCase):
         completed = next(item for item in manifest['cases'] if item['case_id'] == good_case.case_id)
         self.assertEqual(completed['volume_geometry_ready_path'], 'C:/tmp/volume_geometry_ready.json')
         self.assertEqual(completed['volume_geometry_aligned_path'], 'C:/tmp/volume_geometry_aligned.json')
+        self.assertEqual(completed['onh3d_case_path'], 'C:/tmp/onh3d_case.json')
+        self.assertEqual(completed['onh3d_case_export_status'], 'complete')
+        self.assertEqual(completed['preferred_stage3_input_path'], 'C:/tmp/onh3d_case.json')
+        self.assertEqual(completed['status_path'], 'C:/tmp/status.json')
+        self.assertEqual(completed['failure_path'], 'C:/tmp/failure.json')
         self.assertNotIn('manual_review_pending', completed)
         self.assertNotIn('stage2_root', completed)
 
@@ -64,6 +74,11 @@ class BatchRunnerTests(unittest.TestCase):
                      'stage1_results_path': 'C:/tmp/a_stage1.json',
                      'volume_geometry_ready_path': 'C:/tmp/a_geometry.json',
                      'volume_geometry_aligned_path': 'C:/tmp/a_geometry_aligned.json',
+                     'onh3d_case_path': 'C:/tmp/a_onh3d_case.json',
+                     'onh3d_case_export_status': 'complete',
+                     'preferred_stage3_input_path': 'C:/tmp/a_onh3d_case.json',
+                     'status_path': 'C:/tmp/a_status.json',
+                     'failure_path': 'C:/tmp/a_failure.json',
                      'skipped': False,
                  },
                  {
@@ -72,6 +87,11 @@ class BatchRunnerTests(unittest.TestCase):
                      'stage1_results_path': 'C:/tmp/b_stage1.json',
                      'volume_geometry_ready_path': 'C:/tmp/b_geometry.json',
                      'volume_geometry_aligned_path': 'C:/tmp/b_geometry_aligned.json',
+                     'onh3d_case_path': 'C:/tmp/b_onh3d_case.json',
+                     'onh3d_case_export_status': 'complete',
+                     'preferred_stage3_input_path': 'C:/tmp/b_onh3d_case.json',
+                     'status_path': 'C:/tmp/b_status.json',
+                     'failure_path': 'C:/tmp/b_failure.json',
                      'skipped': False,
                  },
              ]) as run_stage1_mock:

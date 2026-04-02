@@ -111,11 +111,17 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         payload = json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))
         geometry = json.loads(Path(result['volume_geometry_ready_path']).read_text(encoding='utf-8'))
         aligned = json.loads(Path(result['volume_geometry_aligned_path']).read_text(encoding='utf-8'))
+        onh3d_case = json.loads(Path(result['onh3d_case_path']).read_text(encoding='utf-8'))
         self.assertEqual(payload['workflow_mode'], '512_direct_geometry')
         self.assertEqual(payload['input_kind'], 'volume_512_dicom')
         self.assertEqual(payload['source'], 'nnunet_volume_geometry_inference')
+        self.assertEqual(payload['preferred_stage3_input']['artifact_kind'], 'onh3d_case')
+        self.assertEqual(payload['preferred_stage3_input']['consumer'], 'stage3')
+        self.assertEqual(payload['preferred_stage3_input']['path'], 'onh3d_case.json')
+        self.assertEqual(payload['preferred_stage3_input']['export_status'], 'complete')
         self.assertEqual(payload['artifacts']['volume_geometry_ready'], 'volume_geometry_ready.json')
         self.assertEqual(payload['artifacts']['volume_geometry_aligned'], 'volume_geometry_aligned.json')
+        self.assertEqual(payload['artifacts']['onh3d_case'], 'onh3d_case.json')
         self.assertEqual(payload['artifacts']['volume_geometry_qc_top'], 'volume_geometry_qc_top.png')
         self.assertEqual(payload['artifacts']['volume_geometry_qc_oblique'], 'volume_geometry_qc_oblique.png')
         self.assertEqual(payload['artifacts']['volume_geometry_qc_side'], 'volume_geometry_qc_side.png')
@@ -156,6 +162,18 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         self.assertEqual(aligned['qc_views']['top']['path'], 'volume_geometry_qc_top.png')
         self.assertEqual(aligned['qc_views']['oblique']['path'], 'volume_geometry_qc_oblique.png')
         self.assertEqual(aligned['qc_views']['side']['path'], 'volume_geometry_qc_side.png')
+        self.assertEqual(payload['onh3d_case_export_status'], 'complete')
+        self.assertEqual(onh3d_case['artifact_kind'], 'onh3d_case')
+        self.assertEqual(onh3d_case['export_status'], 'complete')
+        self.assertEqual(onh3d_case['world_unit'], 'mm')
+        self.assertIn('bmo_ring_3d', onh3d_case)
+        self.assertIn('ilm_surface', onh3d_case)
+        self.assertEqual(
+            onh3d_case['bmo_ring_3d']['vertices_3d'][0],
+            onh3d_case['bmo_ring_3d']['vertices_3d'][-1],
+        )
+        self.assertGreater(len(onh3d_case['ilm_surface']['faces']), 0)
+        self.assertEqual(onh3d_case['sector_reference']['angle_zero_axis_3d'], [1.0, 0.0, 0.0])
 
     def test_stage1_volume_defers_physical_points_without_verified_inter_slice_spacing(self):
         root = self._tmp_root()
@@ -233,6 +251,7 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
 
         geometry = json.loads(Path(result['volume_geometry_ready_path']).read_text(encoding='utf-8'))
         aligned = json.loads(Path(result['volume_geometry_aligned_path']).read_text(encoding='utf-8'))
+        onh3d_case = json.loads(Path(result['onh3d_case_path']).read_text(encoding='utf-8'))
         self.assertEqual(geometry['physical_3d_status'], 'deferred_unverified_inter_slice_spacing')
         self.assertFalse(geometry['spacing_metadata']['verification']['inter_slice_spacing_verified'])
         self.assertIsNone(geometry['bmo_point_set_3d_native_physical'])
@@ -240,6 +259,13 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         self.assertEqual(aligned['render_space'], 'aligned_native_index')
         self.assertFalse(aligned['alignment_flags']['aligned_physical_space_available'])
         self.assertEqual(aligned['native_physical_alignment']['status'], 'skipped_unverified_spacing')
+        self.assertEqual(payload := json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))['onh3d_case_export_status'], 'unavailable_unverified_physical_spacing')
+        stage1_results = json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))
+        self.assertEqual(stage1_results['preferred_stage3_input']['path'], 'onh3d_case.json')
+        self.assertEqual(stage1_results['preferred_stage3_input']['export_status'], 'unavailable_unverified_physical_spacing')
+        self.assertEqual(onh3d_case['export_status'], 'unavailable_unverified_physical_spacing')
+        self.assertIsNone(onh3d_case['bmo_ring_3d'])
+        self.assertIsNone(onh3d_case['ilm_surface'])
 
     def test_stage1_volume_disc_range_out_of_bounds_fails_clearly(self):
         root = self._tmp_root()

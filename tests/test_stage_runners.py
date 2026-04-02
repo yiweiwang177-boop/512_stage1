@@ -84,6 +84,7 @@ class StageRunnerTests(unittest.TestCase):
         self.assertTrue((cli_stage1_root / 'stage1_results.json').exists())
         self.assertTrue((cli_stage1_root / 'volume_geometry_ready.json').exists())
         self.assertTrue((cli_stage1_root / 'volume_geometry_aligned.json').exists())
+        self.assertTrue((cli_stage1_root / 'onh3d_case.json').exists())
         self.assertTrue((cli_stage1_root / 'volume_geometry_qc_top.png').exists())
         self.assertTrue((cli_stage1_root / 'volume_geometry_qc_oblique.png').exists())
         self.assertTrue((cli_stage1_root / 'volume_geometry_qc_side.png').exists())

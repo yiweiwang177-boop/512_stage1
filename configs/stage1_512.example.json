@@ -1,0 +1,9 @@
+{
+  "excel_files": [],
+  "excel_dir": "",
+  "group_root": "data",
+  "nnunet_results_root": "weights",
+  "stage1_root_template": "runs/stage1/{case_id}",
+  "max_cases": null,
+  "force": false
+}
