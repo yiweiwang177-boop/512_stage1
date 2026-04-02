@@ -18,6 +18,7 @@ HEIDELBERG_LATERALITY = 'R'
 HEIDELBERG_BSCAN_WIDTH_MM = 0.0057
 HEIDELBERG_BSCAN_HEIGHT_MM = 0.0038
 HEIDELBERG_ENFACE_RESOLUTION_MM = 0.0057
+FIXED_512_INTER_SLICE_SPACING_MM = 0.0117188
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_NNUNET_RESULTS_ROOT = Path('weights')
 NNUNET_MODEL_SUBPATH = Path('model') / 'nnUNet_plans'
@@ -134,7 +135,13 @@ def _build_spacing_metadata(dicom_path: Path) -> dict:
     in_slice_depth_spacing = _float_or_none(pixel_spacing_list[0]) if pixel_spacing_list and len(pixel_spacing_list) >= 1 else None
     in_slice_lateral_spacing = _float_or_none(pixel_spacing_list[1]) if pixel_spacing_list and len(pixel_spacing_list) >= 2 else None
     slice_thickness_reported = _float_or_none(raw_slice_thickness['raw_value']) if raw_slice_thickness['present'] else None
-    inter_slice_spacing = _float_or_none(raw_spacing_between_slices['raw_value']) if raw_spacing_between_slices['present'] else None
+    explicit_inter_slice_spacing = _float_or_none(raw_spacing_between_slices['raw_value']) if raw_spacing_between_slices['present'] else None
+    inter_slice_spacing = (
+        explicit_inter_slice_spacing
+        if explicit_inter_slice_spacing is not None
+        else float(FIXED_512_INTER_SLICE_SPACING_MM)
+    )
+    inter_slice_spacing_uses_fixed_512_fallback = explicit_inter_slice_spacing is None
 
     interpreted_spacing = {
         'raw_pixel_spacing': _spacing_field_payload(
@@ -164,8 +171,19 @@ def _build_spacing_metadata(dicom_path: Path) -> dict:
         'inter_slice_spacing': _spacing_field_payload(
             inter_slice_spacing,
             'mm',
-            ['SpacingBetweenSlices'] if inter_slice_spacing is not None else [],
-            'Derived only from explicit SpacingBetweenSlices; SliceThickness is not promoted to inter-slice spacing.',
+            (
+                ['SpacingBetweenSlices']
+                if not inter_slice_spacing_uses_fixed_512_fallback
+                else ['fixed_512_inter_slice_spacing_fallback']
+            ),
+            (
+                'Derived from explicit SpacingBetweenSlices.'
+                if not inter_slice_spacing_uses_fixed_512_fallback
+                else (
+                    '512 workflow fixed inter-slice spacing fallback of 0.0117188 mm applied because '
+                    'SpacingBetweenSlices was missing; this is not an explicit DICOM SpacingBetweenSlices value.'
+                )
+            ),
         ),
     }
     derivation_map = {
@@ -186,8 +204,19 @@ def _build_spacing_metadata(dicom_path: Path) -> dict:
             'detail': 'Preserved as reported thickness only; not used as inter-slice spacing automatically.',
         },
         'inter_slice_spacing': {
-            'from_raw_fields': ['SpacingBetweenSlices'] if inter_slice_spacing is not None else [],
-            'detail': 'Only explicit SpacingBetweenSlices is accepted as verified inter-slice spacing.',
+            'from_raw_fields': (
+                ['SpacingBetweenSlices']
+                if not inter_slice_spacing_uses_fixed_512_fallback
+                else ['fixed_512_inter_slice_spacing_fallback']
+            ),
+            'detail': (
+                'Explicit SpacingBetweenSlices mapped directly to the scanner-native inter-slice axis.'
+                if not inter_slice_spacing_uses_fixed_512_fallback
+                else (
+                    '512 workflow fixed 0.0117188 mm inter-slice spacing fallback applied because '
+                    'SpacingBetweenSlices was missing. This fallback is workflow-specific and is not a general DICOM rule.'
+                )
+            ),
         },
     }
     verification = {
@@ -210,6 +239,13 @@ def _build_spacing_metadata(dicom_path: Path) -> dict:
         'interpreted_spacing': interpreted_spacing,
         'derivation_map': derivation_map,
         'verification': verification,
+        'notes': [
+            (
+                'For the 512 workflow only, missing SpacingBetweenSlices falls back to a fixed '
+                f'{FIXED_512_INTER_SLICE_SPACING_MM:.7f} mm inter-slice spacing.'
+            ),
+            'This fixed 512 spacing fallback is workflow-specific and does not represent a general DICOM interpretation rule.',
+        ],
     }
 
 

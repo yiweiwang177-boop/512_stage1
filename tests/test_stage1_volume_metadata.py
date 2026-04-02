@@ -175,7 +175,7 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         self.assertGreater(len(onh3d_case['ilm_surface']['faces']), 0)
         self.assertEqual(onh3d_case['sector_reference']['angle_zero_axis_3d'], [1.0, 0.0, 0.0])
 
-    def test_stage1_volume_defers_physical_points_without_verified_inter_slice_spacing(self):
+    def test_stage1_volume_uses_fixed_512_inter_slice_spacing_fallback_when_spacing_between_slices_is_missing(self):
         root = self._tmp_root()
         group_dir = root / 'PACG_early'
         group_dir.mkdir(parents=True, exist_ok=True)
@@ -205,6 +205,7 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
 
         def fake_extract_volume_geometry_slice(*, slice_case, preprocessing_item, mask_2d, original_image, spacing_metadata):
             ilm = [[1, 1], [2, 1]]
+            inter_slice_spacing = spacing_metadata['interpreted_spacing']['inter_slice_spacing']['value']
             return {
                 'slice_stem': slice_case.slice_stem,
                 'filename': slice_case.filename,
@@ -235,8 +236,26 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
                     }
                     for point in ilm
                 ],
-                'bmo_3d_native_physical': None,
-                'ilm_3d_native_physical': None,
+                'bmo_3d_native_physical': {
+                    'left': {
+                        'in_slice_lateral_mm': 0.03,
+                        'in_slice_depth_mm': 0.02,
+                        'inter_slice_mm': float(inter_slice_spacing) * int(slice_case.array_slice_index_0based),
+                    },
+                    'right': {
+                        'in_slice_lateral_mm': 0.18,
+                        'in_slice_depth_mm': 0.02,
+                        'inter_slice_mm': float(inter_slice_spacing) * int(slice_case.array_slice_index_0based),
+                    },
+                },
+                'ilm_3d_native_physical': [
+                    {
+                        'in_slice_lateral_mm': 0.03 * point[0],
+                        'in_slice_depth_mm': 0.01 * point[1],
+                        'inter_slice_mm': float(inter_slice_spacing) * int(slice_case.array_slice_index_0based),
+                    }
+                    for point in ilm
+                ],
             }
 
         with mock.patch('oct_onh.volume_geometry.verify_workflow_dependencies', return_value={'torch': True, 'nnunetv2': True}), \
@@ -252,20 +271,29 @@ class Stage1VolumeMetadataTests(unittest.TestCase):
         geometry = json.loads(Path(result['volume_geometry_ready_path']).read_text(encoding='utf-8'))
         aligned = json.loads(Path(result['volume_geometry_aligned_path']).read_text(encoding='utf-8'))
         onh3d_case = json.loads(Path(result['onh3d_case_path']).read_text(encoding='utf-8'))
-        self.assertEqual(geometry['physical_3d_status'], 'deferred_unverified_inter_slice_spacing')
-        self.assertFalse(geometry['spacing_metadata']['verification']['inter_slice_spacing_verified'])
-        self.assertIsNone(geometry['bmo_point_set_3d_native_physical'])
-        self.assertIsNone(geometry['ilm_point_cloud_3d_native_physical'])
-        self.assertEqual(aligned['render_space'], 'aligned_native_index')
-        self.assertFalse(aligned['alignment_flags']['aligned_physical_space_available'])
-        self.assertEqual(aligned['native_physical_alignment']['status'], 'skipped_unverified_spacing')
-        self.assertEqual(payload := json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))['onh3d_case_export_status'], 'unavailable_unverified_physical_spacing')
+        self.assertEqual(geometry['physical_3d_status'], 'verified_native_spacing_ready')
+        self.assertEqual(geometry['spacing_metadata']['interpreted_spacing']['inter_slice_spacing']['value'], 0.0117188)
+        self.assertEqual(
+            geometry['spacing_metadata']['interpreted_spacing']['inter_slice_spacing']['raw_dicom_fields_used'],
+            ['fixed_512_inter_slice_spacing_fallback'],
+        )
+        self.assertTrue(geometry['spacing_metadata']['verification']['inter_slice_spacing_verified'])
+        self.assertTrue(geometry['spacing_metadata']['verification']['physical_coordinate_lifting_ready'])
+        self.assertIn('fixed 0.0117188 mm inter-slice spacing fallback', geometry['spacing_metadata']['derivation_map']['inter_slice_spacing']['detail'])
+        self.assertIn('fixed 0.0117188 mm inter-slice spacing', geometry['spacing_metadata']['notes'][0])
+        self.assertIsNotNone(geometry['bmo_point_set_3d_native_physical'])
+        self.assertIsNotNone(geometry['ilm_point_cloud_3d_native_physical'])
+        self.assertEqual(aligned['render_space'], 'aligned_native_physical')
+        self.assertTrue(aligned['alignment_flags']['aligned_physical_space_available'])
+        self.assertEqual(aligned['native_physical_alignment']['status'], 'aligned')
+        self.assertEqual(payload := json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))['onh3d_case_export_status'], 'complete')
         stage1_results = json.loads(Path(result['stage1_results_path']).read_text(encoding='utf-8'))
         self.assertEqual(stage1_results['preferred_stage3_input']['path'], 'onh3d_case.json')
-        self.assertEqual(stage1_results['preferred_stage3_input']['export_status'], 'unavailable_unverified_physical_spacing')
-        self.assertEqual(onh3d_case['export_status'], 'unavailable_unverified_physical_spacing')
-        self.assertIsNone(onh3d_case['bmo_ring_3d'])
-        self.assertIsNone(onh3d_case['ilm_surface'])
+        self.assertEqual(stage1_results['preferred_stage3_input']['export_status'], 'complete')
+        self.assertEqual(onh3d_case['export_status'], 'complete')
+        self.assertIsNotNone(onh3d_case['voxel_to_world'])
+        self.assertIsNotNone(onh3d_case['bmo_ring_3d'])
+        self.assertIsNotNone(onh3d_case['ilm_surface'])
 
     def test_stage1_volume_disc_range_out_of_bounds_fails_clearly(self):
         root = self._tmp_root()
